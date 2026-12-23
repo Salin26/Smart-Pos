@@ -1,0 +1,8 @@
+{
+  "name": "Remix Smart Baki Khata",
+  "description": "Grocery \u0026 general store POS, FIFO batch inventory, customer credit (baki) ledger, and invoicing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

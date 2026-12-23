@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SMART POS — Retail Point of Sale & Inventory System</title>
+    <meta name="description" content="SMART POS retail point of sale, FIFO batch inventory, supplier purchase receiving, multi-method payments, and PDF invoicing stored locally in SQLite." />
+    <meta property="og:title" content="SMART POS — Retail Point of Sale & Inventory System" />
+    <meta property="og:description" content="SMART POS retail point of sale, FIFO batch inventory, supplier purchase receiving, multi-method payments, and PDF invoicing stored locally in SQLite." />
+    <meta property="og:type" content="website" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      try {
+        if (localStorage.getItem('smart-pos-theme') === 'dark') {
+          document.documentElement.classList.add('dark');
+          document.documentElement.style.colorScheme = 'dark';
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

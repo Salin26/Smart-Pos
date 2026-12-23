@@ -1,0 +1,1389 @@
+
+========================================================================================
+FILE: src/lib/services.ts
+========================================================================================
+import type { DB, Sale, SaleItem, BatchAlloc, Method, User, Product, Customer, Batch } from './types'
+import { r2, r3, dayKey, addDays } from './util'
+
+export const uid = (d: DB, p: string) => `${p}${(++d.meta.seq).toString(36)}`
+export function log(d: DB, userId: string, action: string, detail: string, at?: string) {
+  const u = d.users.find((x) => x.id === userId)
+  d.activity.unshift({ id: uid(d, 'L'), date: at ?? new Date().toISOString(), userId, userName: u?.name ?? 'System', action, detail })
+  if (d.activity.length > 2000) d.activity.length = 2000
+}
+
+// ---------- stock ----------
+export function sellableBatches(d: DB, productId: string, at = new Date().toISOString()) {
+  const day = dayKey(at)
+  return d.batches
+    .filter((b) => b.productId === productId && b.qty > 0 && (!b.expiry || b.expiry >= day))
+    .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt) || (a.expiry ?? '9').localeCompare(b.expiry ?? '9'))
+}
+export const stockOf = (d: DB, productId: string) => r3(d.batches.filter((b) => b.productId === productId).reduce((s, b) => s + b.qty, 0))
+export const sellableStock = (d: DB, productId: string) => r3(sellableBatches(d, productId).reduce((s, b) => s + b.qty, 0))
+
+/** FIFO preview: allocates qty over batches (each at batch price unless overridden). Does not mutate. */
+export function previewLine(d: DB, productId: string, qty: number, override?: number, at?: string) {
+  let rem = r3(qty)
+  const alloc: BatchAlloc[] = []
+  for (const b of sellableBatches(d, productId, at)) {
+    if (rem <= 0) break
+    const take = Math.min(rem, b.qty)
+    alloc.push({ batchId: b.id, qty: r3(take), price: override ?? b.price, cost: b.cost, returned: 0 })
+    rem = r3(rem - take)
+  }
+  const amount = r2(alloc.reduce((s, a) => s + a.qty * a.price, 0))
+  const cost = r2(alloc.reduce((s, a) => s + a.qty * a.cost, 0))
+  return { alloc, amount, cost, short: rem }
+}
+
+// ---------- customers & dues ----------
+export interface DueRow { type: 'sale' | 'opening'; id: string; label: string; date: string; dueDate: string | null; remaining: number; overdue: boolean }
+export function openDues(d: DB, customerId: string): DueRow[] {
+  const today = dayKey()
+  const rows: DueRow[] = []
+  for (const o of d.openings) if (o.customerId === customerId && o.remaining > 0.004)
+    rows.push({ type: 'opening', id: o.id, label: 'Opening balance', date: o.date, dueDate: o.dueDate, remaining: o.remaining, overdue: !!o.dueDate && today > o.dueDate })
+  for (const s of d.sales) if (s.customerId === customerId && s.status === 'completed' && s.due > 0.004)
+    rows.push({ type: 'sale', id: s.id, label: s.invoice, date: s.date, dueDate: s.dueDate, remaining: s.due, overdue: !!s.dueDate && today > s.dueDate })
+  return rows.sort((a, b) => a.date.localeCompare(b.date))
+}
+export const customerDue = (d: DB, id: string) => r2(openDues(d, id).reduce((s, r) => s + r.remaining, 0))
+export const customerOverdue = (d: DB, id: string) => r2(openDues(d, id).filter((r) => r.overdue).reduce((s, r) => s + r.remaining, 0))
+
+export function saveCustomer(d: DB, userId: string, c: Partial<Customer> & { name: string; phone: string; openingBalance?: number; openingDueDate?: string }) {
+  if (c.creditLimit != null && c.creditLimit < 0) throw new Error('Credit limit cannot be negative')
+  if (d.customers.some((x) => x.id !== c.id && x.phone === c.phone && c.phone)) throw new Error('A customer with this phone already exists')
+  if (c.id) {
+    const x = d.customers.find((y) => y.id === c.id)!
+    Object.assign(x, { name: c.name, phone: c.phone, address: c.address ?? '', creditLimit: c.creditLimit ?? 0, active: c.active ?? true })
+    log(d, userId, 'Customer updated', x.name)
+    return x
+  }
+  const x: Customer = { id: uid(d, 'C'), name: c.name, phone: c.phone, address: c.address ?? '', creditLimit: c.creditLimit ?? 0, createdAt: new Date().toISOString(), active: true }
+  d.customers.push(x)
+  if ((c.openingBalance ?? 0) > 0) {
+    const ob = r2(c.openingBalance!)
+    d.openings.push({ id: uid(d, 'OB'), customerId: x.id, amount: ob, remaining: ob, date: new Date().toISOString(), dueDate: c.openingDueDate || addDays(dayKey(), d.settings.defaultCreditDays) })
+  }
+  log(d, userId, 'Customer created', `${x.name}${c.openingBalance ? ` (opening ${c.openingBalance})` : ''}`)
+  return x
+}
+
+// ---------- sales ----------
+export interface SaleInput {
+  customerId: string | null; lines: { productId: string; qty: number; price?: number }[]
+  discountType: 'percent' | 'fixed'; discountValue: number; cash: number; bkash: number
+  dueDate?: string | null; note?: string; userId: string; authorizedBy?: string; at?: string; replaceId?: string
+}
+function restoreStock(d: DB, s: Sale, type: 'cancel' | 'edit', at: string) {
+  for (const it of s.items) for (const a of it.batches) {
+    const left = r3(a.qty - a.returned)
+    if (left <= 0) continue
+    const b = d.batches.find((x) => x.id === a.batchId)
+    if (b) { b.qty = r3(b.qty + left); d.movements.push({ id: uid(d, 'M'), date: at, productId: it.productId, batchId: b.id, type, qty: left, ref: s.invoice }) }
+  }
+}
+export function createSale(d: DB, i: SaleInput): Sale {
+  const at = i.at ?? new Date().toISOString()
+  const user = d.users.find((u) => u.id === i.userId)
+  let id = uid(d, 'S'), invoice = `INV-${String(++d.meta.invoiceSeq).padStart(5, '0')}`
+  if (i.replaceId) {
+    const old = d.sales.find((s) => s.id === i.replaceId)!
+    if (old.status !== 'completed') throw new Error('Only completed sales can be edited')
+    if (old.returnedAmount > 0) throw new Error('Sales with returns cannot be edited')
+    if (d.allocations.some((a) => a.targetId === old.id)) throw new Error('This sale has later due payments applied and cannot be edited')
+    restoreStock(d, old, 'edit', at)
+    d.payments = d.payments.filter((p) => !(p.saleId === old.id && p.type === 'sale'))
+    d.sales = d.sales.filter((s) => s.id !== old.id)
+    id = old.id; invoice = old.invoice; d.meta.invoiceSeq--
+  }
+  if (!i.lines.length) throw new Error('Add at least one item')
+  const items: SaleItem[] = []
+  for (const l of i.lines) {
+    const p = d.products.find((x) => x.id === l.productId)
+    if (!p) throw new Error('Unknown product')
+    if (!(l.qty > 0)) throw new Error(`Quantity for ${p.name} must be greater than zero`)
+    if (l.price != null && l.price < 0) throw new Error('Price cannot be negative')
+    const pv = previewLine(d, p.id, l.qty, l.price, at)
+    if (pv.short > 0) throw new Error(`Insufficient stock for ${p.name} (short by ${pv.short} ${p.unit})`)
+    for (const a of pv.alloc) {
+      const b = d.batches.find((x) => x.id === a.batchId)!
+      b.qty = r3(b.qty - a.qty)
+      if (b.qty < 0) throw new Error('Negative stock is not allowed')
+      d.movements.push({ id: uid(d, 'M'), date: at, productId: p.id, batchId: b.id, type: 'sale', qty: -a.qty, ref: invoice })
+    }
+    items.push({ productId: p.id, name: p.name, unit: p.unit, qty: r3(l.qty), price: r2(pv.amount / l.qty), amount: pv.amount, cost: pv.cost, returnedQty: 0, batches: pv.alloc })
+  }
+  const subtotal = r2(items.reduce((s, x) => s + x.amount, 0))
+  if (i.discountValue < 0) throw new Error('Discount cannot be negative')
+  const discount = r2(i.discountType === 'percent' ? (subtotal * i.discountValue) / 100 : i.discountValue)
+  if (discount > subtotal) throw new Error('Discount cannot exceed the subtotal')
+  if (user?.role === 'cashier' && !i.authorizedBy && subtotal > 0 && (discount / subtotal) * 100 > d.settings.cashierMaxDiscount)
+    throw new Error(`Discount above ${d.settings.cashierMaxDiscount}% needs owner authorization`)
+  const total = r2(subtotal - discount)
+  if (i.cash < 0 || i.bkash < 0) throw new Error('Payment amounts cannot be negative')
+  const paid = r2(i.cash + i.bkash)
+  if (paid > total + 0.004) throw new Error('Paid amount exceeds the bill total')
+  const due = r2(total - paid)
+  if (due > 0) {
+    if (!i.customerId) throw new Error('Walk-in sales must be fully paid')
+    const c = d.customers.find((x) => x.id === i.customerId)!
+    if (customerDue(d, c.id) + due > c.creditLimit + 0.004) throw new Error(`Credit limit exceeded (limit ${c.creditLimit}, current due ${customerDue(d, c.id)})`)
+  }
+  const sale: Sale = {
+    id, invoice, date: i.replaceId ? at : at, customerId: i.customerId, userId: i.userId, items, subtotal, discountType: i.discountType,
+    discountValue: i.discountValue, discount, total, paidCash: r2(i.cash), paidBkash: r2(i.bkash), due, status: 'completed', returnedAmount: 0, note: i.note,
+    dueDate: due > 0 ? i.dueDate || addDays(dayKey(at), d.settings.defaultCreditDays) : null, editedAt: i.replaceId ? new Date().toISOString() : undefined,
+  }
+  d.sales.unshift(sale)
+  for (const [m, amt] of [['cash', i.cash], ['bkash', i.bkash]] as [Method, number][])
+    if (amt > 0) d.payments.push({ id: uid(d, 'P'), date: at, customerId: i.customerId, saleId: id, receiptId: null, type: 'sale', method: m, amount: r2(amt), userId: i.userId })
+  log(d, i.authorizedBy ?? i.userId, i.replaceId ? 'Sale edited' : 'Sale created', `${invoice} total ${total}, due ${due}`, at)
+  return sale
+}
+
+function refundOut(d: DB, s: Sale, method: Method, amount: number, userId: string, at: string, note: string) {
+  if (amount <= 0) return
+  d.payments.push({ id: uid(d, 'P'), date: at, customerId: s.customerId, saleId: s.id, receiptId: null, type: 'refund', method, amount: r2(amount), note, userId })
+  const other: Method = method === 'cash' ? 'bkash' : 'cash'
+  const key = (m: Method) => (m === 'cash' ? 'paidCash' : 'paidBkash') as 'paidCash' | 'paidBkash'
+  const take = Math.min(s[key(method)], amount)
+  s[key(method)] = r2(s[key(method)] - take)
+  s[key(other)] = r2(Math.max(0, s[key(other)] - (amount - take)))
+}
+
+export function cancelSale(d: DB, id: string, userId: string, reason: string, authorizedBy: string) {
+  const s = d.sales.find((x) => x.id === id)!
+  if (s.status !== 'completed') throw new Error('Sale is already cancelled')
+  if (!reason.trim()) throw new Error('A reason is required')
+  const at = new Date().toISOString()
+  restoreStock(d, s, 'cancel', at)
+  // refund whatever the customer actually still has paid into this sale
+  if (s.paidCash > 0) refundOut(d, s, 'cash', s.paidCash, userId, at, `Cancellation of ${s.invoice}`)
+  if (s.paidBkash > 0) refundOut(d, s, 'bkash', s.paidBkash, userId, at, `Cancellation of ${s.invoice}`)
+  s.status = 'cancelled'; s.due = 0; s.cancelReason = reason
+  log(d, authorizedBy, 'Sale cancelled', `${s.invoice}: ${reason}`)
+}
+
+export function returnItems(d: DB, saleId: string, lines: { index: number; qty: number }[], refundMethod: Method, reason: string, userId: string, authorizedBy: string, at = new Date().toISOString()) {
+  const s = d.sales.find((x) => x.id === saleId)!
+  if (s.status !== 'completed') throw new Error('Cannot return items of a cancelled sale')
+  const ratio = s.subtotal > 0 ? s.total / s.subtotal : 1
+  const items = []
+  for (const l of lines.filter((x) => x.qty > 0)) {
+    const it = s.items[l.index]
+    if (l.qty > r3(it.qty - it.returnedQty) + 0.0001) throw new Error(`Cannot return more than sold for ${it.name}`)
+    let left = l.qty, amount = 0, cost = 0
+    for (const a of [...it.batches].reverse()) {
+      if (left <= 0) break
+      const take = Math.min(left, r3(a.qty - a.returned))
+      if (take <= 0) continue
+      a.returned = r3(a.returned + take); left = r3(left - take)
+      amount += take * a.price * ratio; cost += take * a.cost
+      const b = d.batches.find((x) => x.id === a.batchId)
+      if (b) { b.qty = r3(b.qty + take); d.movements.push({ id: uid(d, 'M'), date: at, productId: it.productId, batchId: b.id, type: 'return', qty: take, ref: s.invoice }) }
+    }
+    it.returnedQty = r3(it.returnedQty + l.qty)
+    items.push({ index: l.index, productId: it.productId, name: it.name, qty: l.qty, amount: r2(amount), cost: r2(cost) })
+  }
+  if (!items.length) throw new Error('Select at least one item to return')
+  const amount = r2(items.reduce((x, y) => x + y.amount, 0))
+  const creditApplied = r2(Math.min(s.due, amount))
+  s.due = r2(s.due - creditApplied)
+  const refunded = r2(amount - creditApplied)
+  s.returnedAmount = r2(s.returnedAmount + amount)
+  refundOut(d, s, refundMethod, refunded, userId, at, `Return on ${s.invoice}`)
+  d.returns.unshift({ id: uid(d, 'R'), date: at, saleId, items, amount, creditApplied, refunded, refundMethod, reason, userId })
+  log(d, authorizedBy, 'Return processed', `${s.invoice}: ${amount} (credit ${creditApplied}, refund ${refunded})`, at)
+}
+
+// ---------- customer payments ----------
+export function autoAllocate(d: DB, customerId: string, amount: number) {
+  let rem = amount
+  const out: { targetType: 'sale' | 'opening'; targetId: string; amount: number }[] = []
+  for (const r of openDues(d, customerId)) {
+    if (rem <= 0.004) break
+    const a = r2(Math.min(rem, r.remaining)); out.push({ targetType: r.type, targetId: r.id, amount: a }); rem = r2(rem - a)
+  }
+  return out
+}
+export function receivePayment(d: DB, i: { customerId: string; cash: number; bkash: number; allocations?: { targetType: 'sale' | 'opening'; targetId: string; amount: number }[]; userId: string; note?: string; at?: string }) {
+  const at = i.at ?? new Date().toISOString()
+  const total = r2(i.cash + i.bkash)
+  if (i.cash < 0 || i.bkash < 0 || total <= 0) throw new Error('Enter a payment amount')
+  const c = d.customers.find((x) => x.id === i.customerId)!
+  const due = customerDue(d, c.id)
+  if (total > due + 0.004) throw new Error(`Payment exceeds the customer's due (${due})`)
+  const allocs = (i.allocations ?? autoAllocate(d, c.id, total)).filter((a) => a.amount > 0)
+  const sum = r2(allocs.reduce((s, a) => s + a.amount, 0))
+  if (Math.abs(sum - total) > 0.004) throw new Error(`Allocated ${sum} does not match payment ${total}`)
+  const receiptId = uid(d, 'RC')
+  for (const a of allocs) {
+    if (a.targetType === 'opening') {
+      const o = d.openings.find((x) => x.id === a.targetId)
+      if (!o || o.customerId !== c.id || a.amount > o.remaining + 0.004) throw new Error('Invalid allocation to opening balance')
+      o.remaining = r2(o.remaining - a.amount)
+    } else {
+      const s = d.sales.find((x) => x.id === a.targetId)
+      if (!s || s.customerId !== c.id || s.status !== 'completed' || a.amount > s.due + 0.004) throw new Error('Invalid allocation to sale')
+      s.due = r2(s.due - a.amount)
+      s.paidCash = r2(s.paidCash + (a.amount * i.cash) / total)
+      s.paidBkash = r2(s.paidBkash + (a.amount * i.bkash) / total)
+    }
+    d.allocations.push({ id: uid(d, 'A'), receiptId, targetType: a.targetType, targetId: a.targetId, amount: r2(a.amount), date: at })
+  }
+  for (const [m, amt] of [['cash', i.cash], ['bkash', i.bkash]] as [Method, number][])
+    if (amt > 0) d.payments.push({ id: uid(d, 'P'), date: at, customerId: c.id, saleId: null, receiptId, type: 'due', method: m, amount: r2(amt), note: i.note, userId: i.userId })
+  log(d, i.userId, 'Payment received', `${c.name}: ${total} (cash ${i.cash}, bKash ${i.bkash})`, at)
+}
+
+// ---------- inventory ----------
+export function saveProduct(d: DB, userId: string, p: Partial<Product> & { name: string; sku: string; categoryId: string; unit: string }) {
+  if (d.products.some((x) => x.id !== p.id && x.sku.toLowerCase() === p.sku.toLowerCase())) throw new Error('SKU already exists')
+  if (p.id) { Object.assign(d.products.find((x) => x.id === p.id)!, p); log(d, userId, 'Product updated', p.name); return }
+  d.products.push({ id: uid(d, 'PR'), price: 0, reorderLevel: 0, active: true, ...p } as Product)
+  log(d, userId, 'Product created', p.name)
+}
+export function receiveStock(d: DB, userId: string, i: { productId: string; batchNo: string; qty: number; cost: number; price: number; expiry: string | null; at?: string }) {
+  if (!(i.qty > 0)) throw new Error('Quantity must be positive')
+  if (i.cost < 0 || i.price < 0) throw new Error('Invalid price')
+  const at = i.at ?? new Date().toISOString()
+  const p = d.products.find((x) => x.id === i.productId)!
+  const b: Batch = { id: uid(d, 'B'), productId: p.id, batchNo: i.batchNo, initQty: r3(i.qty), qty: r3(i.qty), cost: i.cost, price: i.price, expiry: i.expiry || null, receivedAt: at }
+  d.batches.push(b); p.price = i.price
+  d.movements.push({ id: uid(d, 'M'), date: at, productId: p.id, batchId: b.id, type: 'purchase', qty: b.qty, ref: b.batchNo })
+  log(d, userId, 'Stock received', `${p.name} ${i.qty} ${p.unit} batch ${i.batchNo}`, at)
+}
+export function adjustBatch(d: DB, userId: string, batchId: string, newQty: number, reason: string) {
+  const b = d.batches.find((x) => x.id === batchId)!
+  if (newQty < 0) throw new Error('Negative stock is not allowed')
+  if (!reason.trim()) throw new Error('A reason is required')
+  const diff = r3(newQty - b.qty)
+  b.qty = r3(newQty)
+  d.movements.push({ id: uid(d, 'M'), date: new Date().toISOString(), productId: b.productId, batchId: b.id, type: 'adjust', qty: diff, ref: b.batchNo, note: reason })
+  log(d, userId, 'Stock adjusted', `${b.batchNo}: ${diff >= 0 ? '+' : ''}${diff} (${reason})`)
+}
+
+// ---------- expenses ----------
+export function addExpense(d: DB, userId: string, e: { category: string; description: string; amount: number; method: Method; date?: string }) {
+  if (!(e.amount > 0)) throw new Error('Amount must be positive')
+  d.expenses.unshift({ id: uid(d, 'E'), date: e.date ?? new Date().toISOString(), category: e.category, description: e.description, amount: r2(e.amount), method: e.method, userId })
+  log(d, userId, 'Expense added', `${e.category} ${e.amount} (${e.method})`, e.date)
+}
+export function deleteExpense(d: DB, id: string, authorizedBy: string) {
+  const e = d.expenses.find((x) => x.id === id)!
+  d.expenses = d.expenses.filter((x) => x.id !== id)
+  log(d, authorizedBy, 'Expense deleted', `${e.category} ${e.amount}`)
+}
+
+// ---------- users / settings ----------
+export function saveUser(d: DB, actor: string, u: { id?: string; name: string; username: string; password: string; role: User['role']; active: boolean }) {
+  if (d.users.some((x) => x.id !== u.id && x.username.toLowerCase() === u.username.toLowerCase())) throw new Error('Username already taken')
+  const after = d.users.map((x) => (x.id === u.id ? { ...x, ...u } : x))
+  if (!after.some((x) => x.role === 'owner' && x.active) && u.id) throw new Error('At least one active owner is required')
+  if (u.id) Object.assign(d.users.find((x) => x.id === u.id)!, u)
+  else d.users.push({ ...u, id: uid(d, 'U') })
+  log(d, actor, 'User saved', `${u.username} (${u.role})`)
+}
+export function saveSettings(d: DB, actor: string, s: Partial<DB['settings']>) { Object.assign(d.settings, s); log(d, actor, 'Settings updated', Object.keys(s).join(', ')) }
+export function saveCategory(d: DB, actor: string, name: string, id?: string) {
+  if (!name.trim()) throw new Error('Name required')
+  if (id) d.categories.find((c) => c.id === id)!.name = name
+  else d.categories.push({ id: uid(d, 'CT'), name })
+  log(d, actor, 'Category saved', name)
+}
+export function markRead(d: DB, keys: string[]) { d.meta.read = Array.from(new Set([...d.meta.read, ...keys])) }
+
+// ---------- reporting ----------
+export function stats(d: DB, from: string, to: string) {
+  const inR = (iso: string) => { const k = dayKey(iso); return k >= from && k <= to }
+  const sales = d.sales.filter((s) => s.status === 'completed' && inR(s.date))
+  const returns = d.returns.filter((r) => inR(r.date) && d.sales.find((s) => s.id === r.saleId)?.status === 'completed')
+  const gross = r2(sales.reduce((s, x) => s + x.subtotal, 0))
+  const discounts = r2(sales.reduce((s, x) => s + x.discount, 0))
+  const retAmt = r2(returns.reduce((s, x) => s + x.amount, 0))
+  const net = r2(gross - discounts - retAmt)
+  const cogs = r2(sales.reduce((s, x) => s + x.items.reduce((a, i) => a + i.cost, 0), 0) - returns.reduce((s, r) => s + r.items.reduce((a, i) => a + i.cost, 0), 0))
+  const expenses = d.expenses.filter((e) => inR(e.date))
+  const expTotal = r2(expenses.reduce((s, e) => s + e.amount, 0))
+  const pay = d.payments.filter((p) => inR(p.date))
+  const flow = (m: Method) => {
+    const inn = r2(pay.filter((p) => p.method === m && p.type !== 'refund').reduce((s, p) => s + p.amount, 0))
+    const out = r2(pay.filter((p) => p.method === m && p.type === 'refund').reduce((s, p) => s + p.amount, 0) + expenses.filter((e) => e.method === m).reduce((s, e) => s + e.amount, 0))
+    return { in: inn, out, net: r2(inn - out) }
+  }
+  return { sales, returns, gross, discounts, returnsAmount: retAmt, net, cogs, grossProfit: r2(net - cogs), expenses: expTotal, netProfit: r2(net - cogs - expTotal), cash: flow('cash'), bkash: flow('bkash') }
+}
+export const totalDue = (d: DB) => r2(d.customers.reduce((s, c) => s + customerDue(d, c.id), 0))
+
+export interface Notice { key: string; kind: 'low' | 'expiring' | 'expired' | 'overdue' | 'limit'; title: string; detail: string }
+export function notices(d: DB): Notice[] {
+  const out: Notice[] = []; const today = dayKey(); const warn = addDays(today, d.settings.expiryWarnDays)
+  for (const p of d.products) if (p.active && p.reorderLevel > 0 && stockOf(d, p.id) <= p.reorderLevel)
+    out.push({ key: `low-${p.id}-${stockOf(d, p.id)}`, kind: 'low', title: `Low stock: ${p.name}`, detail: `${stockOf(d, p.id)} ${p.unit} left (reorder at ${p.reorderLevel})` })
+  for (const b of d.batches) if (b.qty > 0 && b.expiry) {
+    const p = d.products.find((x) => x.id === b.productId)!
+    if (b.expiry < today) out.push({ key: `exp-${b.id}`, kind: 'expired', title: `Expired: ${p.name}`, detail: `Batch ${b.batchNo} expired ${b.expiry}, ${b.qty} ${p.unit} remain (not sellable)` })
+    else if (b.expiry <= warn) out.push({ key: `soon-${b.id}`, kind: 'expiring', title: `Expiring soon: ${p.name}`, detail: `Batch ${b.batchNo} expires ${b.expiry}, ${b.qty} ${p.unit} remain` })
+  }
+  for (const c of d.customers) {
+    const od = customerOverdue(d, c.id)
+    if (od > 0) out.push({ key: `od-${c.id}-${od}`, kind: 'overdue', title: `Overdue: ${c.name}`, detail: `৳${od.toFixed(2)} past due date` })
+    const due = customerDue(d, c.id)
+    if (c.creditLimit > 0 && due >= c.creditLimit * 0.9) out.push({ key: `lim-${c.id}-${due}`, kind: 'limit', title: `Credit limit near: ${c.name}`, detail: `৳${due.toFixed(2)} of ৳${c.creditLimit.toFixed(2)} used` })
+  }
+  return out
+}
+
+
+========================================================================================
+FILE: src/lib/seed.ts
+========================================================================================
+import type { DB } from './types'
+import * as S from './services'
+import { addDays, dayKey, r2 } from './util'
+
+let seedN = 42
+const rnd = () => { seedN = (seedN * 1664525 + 1013904223) % 4294967296; return seedN / 4294967296 }
+const pick = <T,>(a: T[]) => a[Math.floor(rnd() * a.length)]
+const ri = (a: number, b: number) => a + Math.floor(rnd() * (b - a + 1))
+const daysAgo = (n: number, hour = ri(9, 20)) => { const d = new Date(); d.setDate(d.getDate() - n); d.setHours(hour, ri(0, 59), 0, 0); return d.toISOString() }
+
+const CATS: Record<string, [string, string, number][]> = {
+  'Rice & Grains': [['Miniket Rice', 'kg', 72], ['Chinigura Rice', 'kg', 125], ['Atta Flour', 'kg', 58], ['Maida', 'kg', 62], ['Suji', 'kg', 70], ['Red Lentil (Masur)', 'kg', 125], ['Moong Dal', 'kg', 150], ['Chickpea', 'kg', 110], ['Beaten Rice (Chira)', 'kg', 90], ['Semai', 'pack', 35]],
+  'Oil & Spices': [['Soybean Oil 1L', 'pcs', 185], ['Soybean Oil 5L', 'pcs', 880], ['Mustard Oil 500ml', 'pcs', 190], ['Ghee 200g', 'pcs', 260], ['Turmeric Powder', 'pack', 45], ['Chili Powder', 'pack', 55], ['Cumin Seed', 'kg', 640], ['Coriander Powder', 'pack', 50], ['Garam Masala', 'pack', 60], ['Salt 1kg', 'pack', 45]],
+  'Vegetables': [['Potato', 'kg', 40], ['Onion', 'kg', 65], ['Garlic', 'kg', 220], ['Ginger', 'kg', 180], ['Tomato', 'kg', 70], ['Green Chili', 'kg', 120], ['Cucumber', 'kg', 60], ['Carrot', 'kg', 80], ['Brinjal', 'kg', 75], ['Pumpkin', 'kg', 45]],
+  'Dairy & Eggs': [['Milk 1L', 'pcs', 98], ['Powder Milk 500g', 'pack', 520], ['Egg', 'dozen', 145], ['Butter 200g', 'pcs', 240], ['Yogurt 500g', 'pcs', 110], ['Cheese Slice', 'pack', 190], ['Condensed Milk', 'pcs', 85], ['Cream 250ml', 'pcs', 130], ['Paneer 200g', 'pcs', 150], ['Ice Cream Cup', 'pcs', 50]],
+  'Beverages': [['Mineral Water 1L', 'pcs', 25], ['Cola 2L', 'pcs', 110], ['Orange Juice 1L', 'pcs', 130], ['Tea Leaf 500g', 'pack', 230], ['Instant Coffee', 'pcs', 340], ['Energy Drink', 'pcs', 70], ['Lemon Drink', 'pcs', 40], ['Mango Juice', 'pcs', 25], ['Green Tea', 'pack', 160], ['Malt Drink', 'pcs', 280]],
+  'Snacks': [['Potato Chips', 'pack', 30], ['Biscuit Cream', 'pack', 20], ['Salted Biscuit', 'pack', 25], ['Noodles 4pk', 'pack', 60], ['Chanachur', 'pack', 35], ['Chocolate Bar', 'pcs', 50], ['Cake Slice', 'pcs', 20], ['Peanuts', 'kg', 220], ['Popcorn', 'pack', 40], ['Wafer', 'pack', 15]],
+  'Personal Care': [['Bath Soap', 'pcs', 45], ['Shampoo 180ml', 'pcs', 210], ['Toothpaste', 'pcs', 95], ['Toothbrush', 'pcs', 40], ['Hair Oil 200ml', 'pcs', 120], ['Face Wash', 'pcs', 190], ['Body Lotion', 'pcs', 260], ['Deodorant', 'pcs', 250], ['Sanitary Pad', 'pack', 120], ['Razor', 'pcs', 35]],
+  'Household': [['Detergent Powder 1kg', 'pack', 150], ['Dish Soap', 'pcs', 40], ['Floor Cleaner', 'pcs', 160], ['Toilet Cleaner', 'pcs', 135], ['Mosquito Coil', 'pack', 45], ['Insect Spray', 'pcs', 290], ['Tissue Box', 'pcs', 70], ['Garbage Bag', 'pack', 60], ['Matchbox', 'pcs', 5], ['Candle', 'pack', 30]],
+  'Meat & Fish': [['Broiler Chicken', 'kg', 210], ['Beef', 'kg', 780], ['Hilsa Fish', 'kg', 1500], ['Rui Fish', 'kg', 350], ['Shrimp', 'kg', 650], ['Frozen Paratha', 'pack', 220], ['Sausage', 'pack', 280], ['Chicken Nuggets', 'pack', 320], ['Dried Fish', 'kg', 480], ['Mutton', 'kg', 1050]],
+  'Stationery & Misc': [['Notebook', 'pcs', 60], ['Ball Pen', 'pcs', 10], ['Pencil', 'pcs', 8], ['Eraser', 'pcs', 5], ['Glue Stick', 'pcs', 30], ['Battery AA 2pk', 'pack', 50], ['Light Bulb LED', 'pcs', 150], ['Phone Recharge Card', 'pcs', 100], ['Plastic Bag', 'pack', 25], ['Thread Roll', 'pcs', 15]],
+}
+const PERISH = new Set(['Vegetables', 'Dairy & Eggs', 'Meat & Fish', 'Snacks', 'Beverages'])
+const FIRST = ['Rahim', 'Karim', 'Jamal', 'Salma', 'Nasrin', 'Hasan', 'Rafiq', 'Sumi', 'Anwar', 'Farhana', 'Kamal', 'Shirin', 'Mizan', 'Rina', 'Babul', 'Taslima', 'Faruk', 'Parvin', 'Sohel', 'Moni']
+const LAST = ['Uddin', 'Hossain', 'Begum', 'Khatun', 'Ahmed', 'Islam', 'Mia', 'Akter', 'Sarker', 'Chowdhury']
+
+export function emptyDB(): DB {
+  return {
+    users: [], categories: [], products: [], batches: [], movements: [], customers: [], openings: [], sales: [], payments: [], allocations: [],
+    expenses: [], returns: [], activity: [], meta: { seq: 0, invoiceSeq: 0, read: [] },
+    settings: { shopName: 'Smart Baki Khata Store', address: '12 Market Road, Dhaka', phone: '01700-000000', defaultCreditDays: 15, expiryWarnDays: 30, cashierMaxDiscount: 10, units: ['pcs', 'kg', 'ltr', 'pack', 'dozen'], footer: 'Thank you for shopping with us!' },
+  }
+}
+
+export function seedDB(): DB {
+  seedN = 42
+  const d = emptyDB()
+  d.users.push({ id: 'U1', name: 'Shop Owner', username: 'owner', password: 'owner123', role: 'owner', active: true }, { id: 'U2', name: 'Cashier Rubel', username: 'cashier', password: 'cashier123', role: 'cashier', active: true })
+  d.meta.seq = 10
+  const owner = 'U1'
+  // products + 150 batches
+  for (const [cat, list] of Object.entries(CATS)) {
+    const cid = S.uid(d, 'CT'); d.categories.push({ id: cid, name: cat })
+    list.forEach(([name, unit, price], i) => {
+      S.saveProduct(d, owner, { name, sku: `${cat.slice(0, 2).toUpperCase()}${String(i + 1).padStart(3, '0')}`, categoryId: cid, unit, reorderLevel: unit === 'kg' ? 25 : 12 })
+      d.products[d.products.length - 1].price = price
+    })
+  }
+  const bigQty = (u: string) => (u === 'kg' || u === 'ltr' ? ri(150, 400) : ri(120, 300))
+  const mkBatch = (p: DB['products'][0], n: number, ago: number) => {
+    const cat = d.categories.find((c) => c.id === p.categoryId)!.name
+    const base = Object.values(CATS).flat().find((x) => x[0] === p.name)![2]
+    const cost = r2(base * (0.78 + rnd() * 0.08)), price = Math.round(base * (0.98 + rnd() * 0.08))
+    const exp = PERISH.has(cat) ? addDays(dayKey(), ri(25, 240)) : rnd() < 0.3 ? addDays(dayKey(), ri(200, 500)) : null
+    S.receiveStock(d, owner, { productId: p.id, batchNo: `B${ago}-${n}`, qty: bigQty(p.unit), cost, price, expiry: exp, at: daysAgo(ago) })
+  }
+  d.products.forEach((p, i) => mkBatch(p, i, 90))
+  const extras = [...d.products].sort(() => rnd() - 0.5).slice(0, 50)
+  extras.forEach((p, i) => mkBatch(p, i + 200, 45))
+  // expiry scenarios for notifications
+  const bs = d.batches
+  bs[3].expiry = addDays(dayKey(), 6); bs[14].expiry = addDays(dayKey(), 12); bs[33].expiry = addDays(dayKey(), -3)
+  // low stock scenarios
+  for (const i of [5, 21, 47]) { const b = d.batches[i]; b.qty = 4 }
+  // customers
+  for (let i = 0; i < 50; i++) {
+    const hasOB = i % 3 === 0
+    S.saveCustomer(d, owner, {
+      name: `${pick(FIRST)} ${pick(LAST)}`, phone: `017${String(10000000 + i * 137911).slice(0, 8)}`, address: `House ${ri(1, 90)}, Road ${ri(1, 20)}`,
+      creditLimit: pick([5000, 10000, 15000, 25000, 40000]),
+      openingBalance: hasOB ? ri(2, 20) * 100 : 0, openingDueDate: addDays(dayKey(), ri(-25, 20)),
+    })
+  }
+  // 100 sales over 60 days
+  const when = Array.from({ length: 130 }, () => ri(0, 60)).sort((a, b) => b - a)
+  for (const ago of when) {
+    if (d.sales.length >= 100) break
+    const at = daysAgo(ago)
+    const n = ri(2, 7), lines: { productId: string; qty: number }[] = []
+    for (let k = 0; k < n; k++) {
+      const p = pick(d.products)
+      const qty = p.unit === 'kg' || p.unit === 'ltr' ? ri(2, 12) * 0.5 : ri(1, 6)
+      if (!lines.some((l) => l.productId === p.id)) lines.push({ productId: p.id, qty })
+    }
+    const walkIn = rnd() < 0.4
+    const cust = walkIn ? null : pick(d.customers)
+    const sub = r2(lines.reduce((s, l) => s + S.previewLine(d, l.productId, l.qty).amount, 0))
+    const dType = rnd() < 0.5 ? 'percent' as const : 'fixed' as const
+    const dv = rnd() < 0.3 ? (dType === 'percent' ? pick([2, 5, 10]) : pick([5, 10, 20])) : 0
+    const total = r2(sub - (dType === 'percent' ? (sub * dv) / 100 : dv))
+    let cash = 0, bkash = 0
+    const mode = walkIn ? pick(['cash', 'bkash', 'split']) : pick(['cash', 'bkash', 'split', 'credit', 'partial', 'partial'])
+    if (mode === 'cash') cash = total
+    else if (mode === 'bkash') bkash = total
+    else if (mode === 'split') { cash = Math.round(total / 2); bkash = r2(total - cash) }
+    else if (mode === 'partial') { cash = Math.round((total * (0.2 + rnd() * 0.5)) / 10) * 10 }
+    try {
+      S.createSale(d, { customerId: cust?.id ?? null, lines, discountType: dType, discountValue: dv, cash, bkash, userId: pick(['U1', 'U2']), at, authorizedBy: owner })
+    } catch { /* skip sales that violate credit limit */ }
+  }
+  // due payments until >=150 payment records
+  let guard = 0
+  while (d.payments.length < 150 && guard++ < 400) {
+    const c = pick(d.customers); const due = S.customerDue(d, c.id)
+    if (due <= 0) continue
+    const amt = Math.min(due, r2(Math.max(50, Math.round((due * (0.3 + rnd() * 0.7)) / 10) * 10)))
+    const cash = rnd() < 0.5 ? amt : 0
+    try { S.receivePayment(d, { customerId: c.id, cash, bkash: amt - cash, userId: pick(['U1', 'U2']), at: daysAgo(ri(0, 25)) }) } catch { /* ignore */ }
+  }
+  // 30 expenses
+  const ex: [string, number, number][] = [['Rent', 6000, 6000], ['Electricity', 800, 1500], ['Salary', 2000, 4000], ['Transport', 100, 500], ['Packaging', 100, 300], ['Tea & Snacks', 50, 150], ['Maintenance', 100, 800], ['Internet', 500, 500]]
+  for (let i = 0; i < 30; i++) { const [cat, lo, hi] = pick(ex); S.addExpense(d, pick(['U1', 'U2']), { category: cat, description: `${cat} payment`, amount: ri(lo, hi), method: rnd() < 0.7 ? 'cash' : 'bkash', date: daysAgo(ri(0, 58)) }) }
+  // 10 returns
+  const cands = d.sales.filter((s) => s.status === 'completed' && s.items.length)
+  let made = 0, tries = 0
+  while (made < 10 && tries++ < 100) {
+    const s = pick(cands); const idx = ri(0, s.items.length - 1); const it = s.items[idx]
+    if (it.returnedQty > 0) continue
+    const q = it.unit === 'kg' ? Math.min(it.qty, 0.5) : 1
+    try { S.returnItems(d, s.id, [{ index: idx, qty: q }], pick(['cash', 'bkash'] as const), pick(['Damaged', 'Wrong item', 'Customer changed mind']), 'U2', owner, new Date().toISOString()); made++ } catch { /* ignore */ }
+  }
+  // reset log noise for read-state
+  d.meta.read = []
+  return d
+}
+
+
+========================================================================================
+FILE: src/pages/pos.tsx
+========================================================================================
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Minus, Plus, Printer, Search, ShoppingCart, Trash2, UserRound } from 'lucide-react'
+import { useDB } from '@/lib/db'
+import { api } from '@/lib/api'
+import { customerDue, previewLine, sellableStock } from '@/lib/services'
+import { addDays, cx, dayKey, money, num, r2 } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Field, Modal, inputCls } from '@/ui/kit'
+import { printInvoice } from './invoice'
+import type { Sale } from '@/lib/types'
+
+interface Line { productId: string; qty: number; price?: number }
+
+export default function POS() {
+  const d = useDB()
+  const { user, run, authorize, params, go } = useApp()
+  const [q, setQ] = useState(''), [cat, setCat] = useState('all')
+  const [cart, setCart] = useState<Line[]>([])
+  const [customerId, setCustomerId] = useState<string>('')
+  const [custQ, setCustQ] = useState('')
+  const [dType, setDType] = useState<'percent' | 'fixed'>('percent')
+  const [dVal, setDVal] = useState(0)
+  const [cash, setCash] = useState(0), [bkash, setBkash] = useState(0)
+  const [dueDate, setDueDate] = useState(addDays(dayKey(), d.settings.defaultCreditDays))
+  const [done, setDone] = useState<Sale | null>(null)
+  const editing = params.editSale ? d.sales.find((s) => s.id === params.editSale) : undefined
+  const loaded = useRef('')
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (editing && loaded.current !== editing.id) {
+      loaded.current = editing.id
+      setCart(editing.items.map((i) => ({ productId: i.productId, qty: i.qty })))
+      setCustomerId(editing.customerId ?? ''); setDType(editing.discountType); setDVal(editing.discountValue)
+      setCash(editing.paidCash); setBkash(editing.paidBkash); setDueDate(editing.dueDate ?? dueDate)
+    }
+  }, [editing]) // eslint-disable-line
+
+  const products = useMemo(() => d.products.filter((p) => p.active && (cat === 'all' || p.categoryId === cat) && (!q || (p.name + p.sku).toLowerCase().includes(q.toLowerCase()))), [d.products, cat, q])
+  // when editing, the original sale's stock is returned to a scratch copy so previews are accurate
+  const base = useMemo(() => {
+    if (!editing) return d
+    const c = structuredClone(d)
+    for (const it of editing.items) for (const a of it.batches) { const b = c.batches.find((x) => x.id === a.batchId); if (b) b.qty += a.qty - a.returned }
+    return c
+  }, [d, editing])
+  const lines = cart.map((l) => {
+    const p = d.products.find((x) => x.id === l.productId)!
+    const pv = previewLine(base, l.productId, l.qty, l.price)
+    return { ...l, p, pv, ok: pv.short <= 0 && l.qty > 0 }
+  })
+  const subtotal = r2(lines.reduce((s, l) => s + l.pv.amount, 0))
+  const discount = r2(Math.min(subtotal, Math.max(0, dType === 'percent' ? (subtotal * dVal) / 100 : dVal)))
+  const total = r2(subtotal - discount)
+  const paid = r2(cash + bkash), due = r2(total - paid)
+  const cust = d.customers.find((c) => c.id === customerId)
+  const curDue = cust ? customerDue(d, cust.id) - (editing && editing.customerId === cust.id ? editing.due : 0) : 0
+
+  const add = (productId: string) => setCart((c) => c.some((l) => l.productId === productId) ? c.map((l) => l.productId === productId ? { ...l, qty: r2(l.qty + 1) } : l) : [...c, { productId, qty: 1 }])
+  const upd = (id: string, patch: Partial<Line>) => setCart((c) => c.map((l) => (l.productId === id ? { ...l, ...patch } : l)))
+  const reset = () => { setCart([]); setCash(0); setBkash(0); setDVal(0); setCustomerId(''); setCustQ(''); loaded.current = ''; if (params.editSale) go('pos') }
+  const setPay = (c: number, b: number) => { setCash(c); setBkash(b) }
+
+  const checkout = async () => {
+    if (!cart.length) return run(() => { throw new Error('Cart is empty') })
+    let authorizedBy: string | undefined
+    if (user.role === 'cashier' && subtotal > 0 && (discount / subtotal) * 100 > d.settings.cashierMaxDiscount) {
+      const o = await authorize(`Discount above ${d.settings.cashierMaxDiscount}% requires owner approval.`); if (!o) return; authorizedBy = o.id
+    }
+    if (editing) { const o = await authorize('Editing a completed sale requires owner approval.'); if (!o) return; authorizedBy = o.id }
+    const s = run(() => api.createSale({ customerId: customerId || null, lines: cart, discountType: dType, discountValue: dVal, cash, bkash, dueDate, userId: user.id, authorizedBy, replaceId: editing?.id }), editing ? 'Sale updated' : 'Sale completed')
+    if (s) { setDone(s); reset() }
+  }
+
+  const filteredCust = d.customers.filter((c) => c.active && (!custQ || (c.name + c.phone).toLowerCase().includes(custQ.toLowerCase()))).slice(0, 30)
+
+  return (
+    <div className="grid grid-cols-[minmax(0,1.25fr)_minmax(0,1.35fr)_340px] gap-3 h-[calc(100vh-2rem)]">
+      {/* products */}
+      <Card className="flex flex-col min-h-0">
+        <div className="p-3 border-b border-white/8 space-y-2">
+          <div className="relative"><Search size={14} className="absolute left-3 top-2.5 text-zinc-500" />
+            <input ref={searchRef} autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name or scan SKU, press Enter" className={cx(inputCls, 'pl-8')}
+              onKeyDown={(e) => { if (e.key === 'Enter') { const p = d.products.find((x) => x.sku.toLowerCase() === q.trim().toLowerCase()) ?? (products.length === 1 ? products[0] : undefined); if (p) { add(p.id); setQ('') } } }} /></div>
+          <div className="flex gap-1.5 overflow-x-auto pb-1">
+            {[{ id: 'all', name: 'All' }, ...d.categories].map((c) => <button key={c.id} onClick={() => setCat(c.id)} className={cx('px-2.5 h-7 rounded-full text-xs whitespace-nowrap border', cat === c.id ? 'bg-brand text-black border-brand font-semibold' : 'border-white/10 text-zinc-400 hover:text-white')}>{c.name}</button>)}
+          </div>
+        </div>
+        <div className="p-3 overflow-auto grid grid-cols-2 xl:grid-cols-3 gap-2 content-start">
+          {products.map((p) => {
+            const st = sellableStock(d, p.id); const pv = previewLine(d, p.id, 1)
+            const price = pv.alloc[0]?.price ?? p.price
+            return (
+              <button key={p.id} disabled={st <= 0} onClick={() => add(p.id)} className="text-left rounded-lg border border-white/8 bg-panel2 p-2.5 hover:border-brand/60 disabled:opacity-35 transition">
+                <div className="text-[13px] font-medium text-zinc-100 leading-tight line-clamp-2 min-h-8">{p.name}</div>
+                <div className="flex items-center justify-between mt-2"><span className="text-brand font-semibold tabular-nums">{money(price)}<span className="text-zinc-600 font-normal">/{p.unit}</span></span></div>
+                <div className={cx('text-[11px] mt-0.5', st <= p.reorderLevel ? 'text-red-400' : 'text-zinc-500')}>{st <= 0 ? 'Out of stock' : `${num(st)} ${p.unit} in stock`}</div>
+              </button>
+            )
+          })}
+          {!products.length && <div className="col-span-full text-center text-zinc-600 py-10 text-xs">No products found</div>}
+        </div>
+      </Card>
+
+      {/* cart */}
+      <Card className="flex flex-col min-h-0">
+        <div className="px-4 py-3 border-b border-white/8 flex items-center justify-between">
+          <div className="flex items-center gap-2 font-semibold text-white"><ShoppingCart size={15} className="text-brand" />{editing ? `Editing ${editing.invoice}` : 'Current bill'}</div>
+          {cart.length > 0 && <button className="text-xs text-zinc-500 hover:text-red-400" onClick={reset}>{editing ? 'Cancel edit' : 'Clear'}</button>}
+        </div>
+        <div className="flex-1 overflow-auto">
+          {!cart.length ? <div className="h-full flex flex-col items-center justify-center text-zinc-600 text-xs gap-2"><ShoppingCart size={28} />Tap a product to add it</div> : (
+            <table className="tbl"><thead><tr><th>Item</th><th>Qty</th><th className="r">Price</th><th className="r">Amount</th><th /></tr></thead><tbody>
+              {lines.map((l) => (
+                <tr key={l.productId}>
+                  <td className="max-w-[150px]"><div className="text-zinc-100 truncate">{l.p.name}</div>
+                    {!l.ok && <div className="text-[11px] text-red-400">Only {num(sellableStock(base, l.productId))} {l.p.unit} available</div>}
+                    {l.pv.alloc.length > 1 && !l.price && <div className="text-[10px] text-zinc-500">{l.pv.alloc.length} batches (FIFO)</div>}</td>
+                  <td><div className="flex items-center gap-1">
+                    <button className="size-6 rounded bg-white/5 grid place-items-center" onClick={() => upd(l.productId, { qty: Math.max(0.001, r2(l.qty - (l.p.unit === 'kg' || l.p.unit === 'ltr' ? 0.5 : 1))) })}><Minus size={11} /></button>
+                    <input type="number" step="any" min="0" value={l.qty} onChange={(e) => upd(l.productId, { qty: Number(e.target.value) })} className="w-14 h-7 rounded bg-[#0c0c0c] border border-white/10 text-center text-xs" />
+                    <button className="size-6 rounded bg-white/5 grid place-items-center" onClick={() => upd(l.productId, { qty: r2(l.qty + (l.p.unit === 'kg' || l.p.unit === 'ltr' ? 0.5 : 1)) })}><Plus size={11} /></button>
+                    <span className="text-zinc-600 text-[11px]">{l.p.unit}</span></div></td>
+                  <td className="r"><input type="number" step="any" min="0" value={l.price ?? (l.qty ? r2(l.pv.amount / l.qty) : 0)} onChange={(e) => upd(l.productId, { price: Number(e.target.value) })} className="w-16 h-7 rounded bg-[#0c0c0c] border border-white/10 text-right text-xs px-1" /></td>
+                  <td className="r text-zinc-100">{money(l.pv.amount)}</td>
+                  <td><button onClick={() => setCart((c) => c.filter((x) => x.productId !== l.productId))} className="text-zinc-600 hover:text-red-400"><Trash2 size={13} /></button></td>
+                </tr>
+              ))}
+            </tbody></table>
+          )}
+        </div>
+        <div className="px-4 py-3 border-t border-white/8 text-xs text-zinc-500">{cart.length} item(s) · prices follow the oldest batch first; edit the price field to override.</div>
+      </Card>
+
+      {/* checkout */}
+      <Card className="flex flex-col min-h-0 overflow-auto p-4 gap-3">
+        <div>
+          <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 flex items-center gap-1"><UserRound size={12} />Customer</div>
+          <input value={custQ} onChange={(e) => setCustQ(e.target.value)} placeholder="Search customer…" className={cx(inputCls, 'mb-1.5')} />
+          <select value={customerId} onChange={(e) => { setCustomerId(e.target.value); if (!e.target.value && due > 0) setPay(total, 0) }} className={inputCls}>
+            <option value="">Walk-in customer (pay in full)</option>
+            {filteredCust.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.phone}</option>)}
+          </select>
+          {cust && <div className="mt-1.5 text-[11px] text-zinc-400 flex justify-between"><span>Current due <b className="text-red-300">{money(curDue)}</b></span><span>Limit {money(cust.creditLimit)}</span></div>}
+        </div>
+
+        <div className="grid grid-cols-[1fr_96px] gap-2">
+          <Field label="Discount"><input type="number" min="0" step="any" value={dVal || ''} onChange={(e) => setDVal(Number(e.target.value))} className={inputCls} placeholder="0" /></Field>
+          <Field label="Type"><select value={dType} onChange={(e) => setDType(e.target.value as 'percent' | 'fixed')} className={inputCls}><option value="percent">%</option><option value="fixed">৳ Fixed</option></select></Field>
+        </div>
+
+        <div className="rounded-lg bg-panel2 p-3 space-y-1 text-[13px]">
+          <Row l="Subtotal" v={money(subtotal)} /><Row l="Discount" v={'-' + money(discount)} />
+          <div className="flex justify-between items-baseline pt-1 border-t border-white/8"><span className="text-zinc-300">Total</span><span className="text-2xl font-bold text-brand tabular-nums">{money(total)}</span></div>
+        </div>
+
+        <div>
+          <div className="flex gap-1.5 mb-2">
+            <Button size="sm" variant="outline" onClick={() => setPay(total, 0)}>Cash</Button>
+            <Button size="sm" variant="outline" onClick={() => setPay(0, total)}>bKash</Button>
+            <Button size="sm" variant="outline" onClick={() => setPay(Math.round(total / 2), r2(total - Math.round(total / 2)))}>Split</Button>
+            <Button size="sm" variant="outline" disabled={!customerId} onClick={() => setPay(0, 0)}>Credit</Button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Cash paid"><input type="number" min="0" step="any" value={cash || ''} onChange={(e) => setCash(Number(e.target.value))} className={inputCls} placeholder="0" /></Field>
+            <Field label="bKash paid"><input type="number" min="0" step="any" value={bkash || ''} onChange={(e) => setBkash(Number(e.target.value))} className={inputCls} placeholder="0" /></Field>
+          </div>
+        </div>
+
+        <div className="flex justify-between text-[13px]"><span className="text-zinc-400">{due < 0 ? 'Overpaid' : 'Due (baki)'}</span>
+          <span className={cx('font-semibold tabular-nums', due > 0 ? 'text-red-300' : due < 0 ? 'text-yellow-300' : 'text-emerald-300')}>{money(Math.abs(due))}</span></div>
+        {due > 0 && !customerId && <Badge tone="red">Walk-in sales must be fully paid</Badge>}
+        {due > 0 && customerId && <Field label="Due date"><input type="date" value={dueDate} min={dayKey()} onChange={(e) => setDueDate(e.target.value)} className={inputCls} /></Field>}
+
+        <div className="mt-auto pt-2"><Button className="w-full h-11 text-sm" onClick={checkout} disabled={!cart.length || due < 0 || lines.some((l) => !l.ok)}>{editing ? 'Save changes' : 'Complete sale'} · {money(total)}</Button></div>
+      </Card>
+
+      {done && (
+        <Modal title="Sale completed" onClose={() => setDone(null)} footer={<><Button variant="outline" onClick={() => printInvoice(d, done)}><Printer size={14} />Print invoice</Button><Button onClick={() => setDone(null)}>New sale</Button></>}>
+          <div className="text-center py-2"><div className="text-zinc-500 text-xs">{done.invoice}</div><div className="text-3xl font-bold text-brand mt-1">{money(done.total)}</div>
+            <div className="text-xs text-zinc-400 mt-2">Paid {money(done.paidCash + done.paidBkash)} · Due {money(done.due)}</div></div>
+        </Modal>
+      )}
+    </div>
+  )
+}
+const Row = ({ l, v }: { l: string; v: string }) => <div className="flex justify-between text-zinc-400"><span>{l}</span><span className="tabular-nums text-zinc-200">{v}</span></div>
+
+
+========================================================================================
+FILE: src/pages/inventory.tsx
+========================================================================================
+import { useState } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { z } from 'zod'
+import { PackagePlus, Plus, Search } from 'lucide-react'
+import { useDB } from '@/lib/db'
+import { api } from '@/lib/api'
+import { stockOf } from '@/lib/services'
+import { addDays, dayKey, fmtDate, fmtTime, money, num } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Empty, Field, Modal, PageHeader, Tabs, inputCls } from '@/ui/kit'
+import type { Batch, Product } from '@/lib/types'
+
+const pSchema = z.object({ name: z.string().trim().min(2, 'Required'), sku: z.string().trim().min(1, 'Required'), categoryId: z.string().min(1, 'Select'), unit: z.string().min(1), reorderLevel: z.number({ error: 'Number' }).min(0) })
+function ProductForm({ p, onClose }: { p?: Product; onClose: () => void }) {
+  const d = useDB(); const { user, run, authorize } = useApp()
+  const f = useForm<z.infer<typeof pSchema>>({ resolver: zodResolver(pSchema), defaultValues: { name: p?.name ?? '', sku: p?.sku ?? '', categoryId: p?.categoryId ?? d.categories[0]?.id ?? '', unit: p?.unit ?? d.settings.units[0], reorderLevel: p?.reorderLevel ?? 10 } })
+  const e = f.formState.errors
+  return (
+    <Modal title={p ? 'Edit product' : 'New product'} onClose={onClose}>
+      <form className="grid grid-cols-2 gap-3" onSubmit={f.handleSubmit(async (v) => {
+        if (p) { const o = await authorize('Editing products requires owner approval.'); if (!o) return }
+        if (run(() => api.saveProduct(user.id, { ...v, id: p?.id }), 'Product saved')) onClose()
+      })}>
+        <Field label="Name" className="col-span-2" error={e.name?.message}><input className={inputCls} {...f.register('name')} /></Field>
+        <Field label="SKU / barcode" error={e.sku?.message}><input className={inputCls} {...f.register('sku')} /></Field>
+        <Field label="Category"><select className={inputCls} {...f.register('categoryId')}>{d.categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
+        <Field label="Unit (decimals allowed)"><select className={inputCls} {...f.register('unit')}>{d.settings.units.map((u) => <option key={u}>{u}</option>)}</select></Field>
+        <Field label="Reorder level" error={e.reorderLevel?.message}><input type="number" step="any" className={inputCls} {...f.register('reorderLevel', { valueAsNumber: true })} /></Field>
+        <div className="col-span-2 flex justify-end gap-2"><Button type="button" variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit">Save</Button></div>
+      </form>
+    </Modal>
+  )
+}
+
+const bSchema = z.object({ productId: z.string().min(1, 'Select a product'), batchNo: z.string().trim().min(1, 'Required'), qty: z.number({ error: 'Number' }).positive('Must be > 0'), cost: z.number({ error: 'Number' }).min(0), price: z.number({ error: 'Number' }).min(0), expiry: z.string() })
+function BatchForm({ productId, onClose }: { productId?: string; onClose: () => void }) {
+  const d = useDB(); const { user, run } = useApp()
+  const f = useForm<z.infer<typeof bSchema>>({ resolver: zodResolver(bSchema), defaultValues: { productId: productId ?? '', batchNo: `B${dayKey().replace(/-/g, '')}`, qty: 0, cost: 0, price: 0, expiry: '' } })
+  const e = f.formState.errors
+  return (
+    <Modal title="Receive stock (new batch)" onClose={onClose}>
+      <form className="grid grid-cols-2 gap-3" onSubmit={f.handleSubmit((v) => { if (run(() => api.receiveStock(user.id, { ...v, expiry: v.expiry || null }), 'Batch added')) onClose() })}>
+        <Field label="Product" className="col-span-2" error={e.productId?.message}><select className={inputCls} {...f.register('productId')}><option value="">Select…</option>{d.products.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.sku})</option>)}</select></Field>
+        <Field label="Batch no." error={e.batchNo?.message}><input className={inputCls} {...f.register('batchNo')} /></Field>
+        <Field label="Quantity" error={e.qty?.message}><input type="number" step="any" className={inputCls} {...f.register('qty', { valueAsNumber: true })} /></Field>
+        <Field label="Cost price (৳)" error={e.cost?.message}><input type="number" step="any" className={inputCls} {...f.register('cost', { valueAsNumber: true })} /></Field>
+        <Field label="Selling price (৳)" error={e.price?.message}><input type="number" step="any" className={inputCls} {...f.register('price', { valueAsNumber: true })} /></Field>
+        <Field label="Expiry date (optional)" className="col-span-2"><input type="date" className={inputCls} {...f.register('expiry')} /></Field>
+        <div className="col-span-2 flex justify-end gap-2"><Button type="button" variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit">Add batch</Button></div>
+      </form>
+    </Modal>
+  )
+}
+
+export default function Inventory() {
+  const d = useDB(); const { user, authorize, run } = useApp()
+  const [tab, setTab] = useState<'products' | 'batches' | 'moves'>('products')
+  const [q, setQ] = useState(''), [pf, setPf] = useState<Product | 'new' | null>(null), [bf, setBf] = useState<string | 'new' | null>(null)
+  const [adj, setAdj] = useState<Batch | null>(null), [aq, setAq] = useState(0), [ar, setAr] = useState('')
+  const today = dayKey(), soon = addDays(today, d.settings.expiryWarnDays)
+  const pn = (id: string) => d.products.find((p) => p.id === id)
+  const products = d.products.filter((p) => !q || (p.name + p.sku).toLowerCase().includes(q.toLowerCase()))
+  const batches = d.batches.filter((b) => !q || (pn(b.productId)!.name + b.batchNo).toLowerCase().includes(q.toLowerCase())).sort((a, b) => (a.expiry ?? '9').localeCompare(b.expiry ?? '9'))
+  return (
+    <>
+      <PageHeader title="Inventory & Batches" sub="FIFO stock with expiry tracking">
+        <Button variant="outline" onClick={() => setBf('new')}><PackagePlus size={14} />Receive stock</Button>
+        <Button onClick={() => setPf('new')}><Plus size={14} />New product</Button>
+      </PageHeader>
+      <div className="flex items-center justify-between mb-3">
+        <Tabs value={tab} onChange={setTab} items={[{ id: 'products', label: 'Products' }, { id: 'batches', label: 'Batches' }, { id: 'moves', label: 'Stock movements' }]} />
+        <div className="relative w-64"><Search size={14} className="absolute left-3 top-2.5 text-zinc-500" /><input className={inputCls + ' pl-8'} placeholder="Search" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+      </div>
+      <Card className="overflow-auto max-h-[calc(100vh-10rem)]">
+        {tab === 'products' && <table className="tbl"><thead><tr><th>SKU</th><th>Product</th><th>Category</th><th className="r">Stock</th><th className="r">Reorder</th><th className="r">Price</th><th>Status</th><th /></tr></thead><tbody>
+          {products.map((p) => { const s = stockOf(d, p.id); return (
+            <tr key={p.id}><td className="text-zinc-500">{p.sku}</td><td className="text-zinc-100">{p.name}</td><td>{d.categories.find((c) => c.id === p.categoryId)?.name}</td><td className="r">{num(s)} {p.unit}</td><td className="r">{p.reorderLevel}</td><td className="r">{money(p.price)}</td>
+              <td>{s <= 0 ? <Badge tone="red">Out</Badge> : s <= p.reorderLevel ? <Badge tone="yellow">Low</Badge> : <Badge tone="green">OK</Badge>}</td>
+              <td className="text-right"><Button size="sm" variant="ghost" onClick={() => setBf(p.id)}>+ Batch</Button><Button size="sm" variant="ghost" onClick={() => setPf(p)}>Edit</Button></td></tr>) })}</tbody></table>}
+        {tab === 'batches' && <table className="tbl"><thead><tr><th>Batch</th><th>Product</th><th>Received</th><th>Expiry</th><th className="r">Initial</th><th className="r">Remaining</th><th className="r">Cost</th><th className="r">Price</th><th /></tr></thead><tbody>
+          {batches.map((b) => { const p = pn(b.productId)!; return (
+            <tr key={b.id}><td>{b.batchNo}</td><td className="text-zinc-100">{p.name}</td><td>{fmtDate(b.receivedAt)}</td>
+              <td>{b.expiry ? <>{fmtDate(b.expiry)} {b.qty > 0 && (b.expiry < today ? <Badge tone="red">Expired</Badge> : b.expiry <= soon ? <Badge tone="yellow">Soon</Badge> : null)}</> : '-'}</td>
+              <td className="r">{num(b.initQty)}</td><td className="r">{num(b.qty)} {p.unit}</td><td className="r">{money(b.cost)}</td><td className="r">{money(b.price)}</td>
+              <td className="text-right"><Button size="sm" variant="ghost" onClick={async () => { if (await authorize('Stock adjustments require owner approval.')) { setAdj(b); setAq(b.qty); setAr('') } }}>Adjust</Button></td></tr>) })}</tbody></table>}
+        {tab === 'moves' && <table className="tbl"><thead><tr><th>Date</th><th>Product</th><th>Type</th><th>Ref</th><th className="r">Qty</th><th>Note</th></tr></thead><tbody>
+          {[...d.movements].reverse().slice(0, 300).filter((m) => !q || pn(m.productId)!.name.toLowerCase().includes(q.toLowerCase())).map((m) => <tr key={m.id}><td>{fmtTime(m.date)}</td><td className="text-zinc-100">{pn(m.productId)?.name}</td><td><Badge tone={m.qty < 0 ? 'red' : 'green'}>{m.type}</Badge></td><td>{m.ref}</td><td className="r">{m.qty > 0 ? '+' : ''}{num(m.qty)}</td><td className="text-zinc-500">{m.note}</td></tr>)}</tbody></table>}
+        {((tab === 'products' && !products.length) || (tab === 'batches' && !batches.length)) && <Empty>Nothing found</Empty>}
+      </Card>
+      {pf && <ProductForm p={pf === 'new' ? undefined : pf} onClose={() => setPf(null)} />}
+      {bf && <BatchForm productId={bf === 'new' ? undefined : bf} onClose={() => setBf(null)} />}
+      {adj && <Modal title={`Adjust ${adj.batchNo}`} onClose={() => setAdj(null)} footer={<Button onClick={() => { if (run(() => api.adjustBatch(user.id, adj.id, aq, ar), 'Stock adjusted')) setAdj(null) }}>Save adjustment</Button>}>
+        <div className="space-y-3"><Field label={`New remaining quantity (was ${num(adj.qty)})`}><input type="number" step="any" min="0" className={inputCls} value={aq} onChange={(e) => setAq(Number(e.target.value))} /></Field>
+          <Field label="Reason"><input className={inputCls} value={ar} onChange={(e) => setAr(e.target.value)} placeholder="Damage, count correction…" /></Field></div></Modal>}
+    </>
+  )
+}
+
+
+========================================================================================
+FILE: src/pages/customers.tsx
+========================================================================================
+import { useState } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { z } from 'zod'
+import { Plus, Search, Wallet } from 'lucide-react'
+import { useDB } from '@/lib/db'
+import { api } from '@/lib/api'
+import { autoAllocate, customerDue, customerOverdue, openDues, totalDue } from '@/lib/services'
+import { dayKey, fmtDate, fmtTime, money, r2 } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Empty, Field, Modal, PageHeader, Stat, inputCls } from '@/ui/kit'
+import type { Customer } from '@/lib/types'
+
+const schema = z.object({
+  name: z.string().trim().min(2, 'Name is required'), phone: z.string().trim().regex(/^[0-9+\-\s]{6,16}$/, 'Enter a valid phone'),
+  address: z.string(), creditLimit: z.number({ error: 'Enter a number' }).min(0), openingBalance: z.number({ error: 'Enter a number' }).min(0), openingDueDate: z.string(),
+})
+type FV = z.infer<typeof schema>
+
+function CustomerForm({ c, onClose }: { c?: Customer; onClose: () => void }) {
+  const { user, run } = useApp()
+  const f = useForm<FV>({ resolver: zodResolver(schema), defaultValues: { name: c?.name ?? '', phone: c?.phone ?? '', address: c?.address ?? '', creditLimit: c?.creditLimit ?? 5000, openingBalance: 0, openingDueDate: '' } })
+  const e = f.formState.errors
+  return (
+    <Modal title={c ? 'Edit customer' : 'New customer'} onClose={onClose}>
+      <form className="grid grid-cols-2 gap-3" onSubmit={f.handleSubmit((v) => { if (run(() => api.saveCustomer(user.id, { ...v, id: c?.id }), 'Customer saved')) onClose() })}>
+        <Field label="Name" error={e.name?.message}><input className={inputCls} {...f.register('name')} /></Field>
+        <Field label="Phone" error={e.phone?.message}><input className={inputCls} {...f.register('phone')} /></Field>
+        <Field label="Address" className="col-span-2"><input className={inputCls} {...f.register('address')} /></Field>
+        <Field label="Credit limit (৳)" error={e.creditLimit?.message}><input type="number" step="any" className={inputCls} {...f.register('creditLimit', { valueAsNumber: true })} /></Field>
+        {!c && <><Field label="Opening balance (৳)" error={e.openingBalance?.message}><input type="number" step="any" className={inputCls} {...f.register('openingBalance', { valueAsNumber: true })} /></Field>
+          <Field label="Opening due date" className="col-span-2"><input type="date" className={inputCls} {...f.register('openingDueDate')} /></Field></>}
+        <div className="col-span-2 flex justify-end gap-2 pt-1"><Button type="button" variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit">Save customer</Button></div>
+      </form>
+    </Modal>
+  )
+}
+
+export function Customers() {
+  const d = useDB(); const { go } = useApp()
+  const [q, setQ] = useState(''), [edit, setEdit] = useState<Customer | 'new' | null>(null), [view, setView] = useState<Customer | null>(null)
+  const rows = d.customers.filter((c) => !q || (c.name + c.phone).toLowerCase().includes(q.toLowerCase()))
+  return (
+    <>
+      <PageHeader title="Customers" sub={`${d.customers.length} customers`}><Button onClick={() => setEdit('new')}><Plus size={14} />New customer</Button></PageHeader>
+      <Card>
+        <div className="p-3 border-b border-white/8"><div className="relative max-w-xs"><Search size={14} className="absolute left-3 top-2.5 text-zinc-500" /><input className={inputCls + ' pl-8'} placeholder="Search name or phone" value={q} onChange={(e) => setQ(e.target.value)} /></div></div>
+        <div className="overflow-auto max-h-[calc(100vh-11rem)]"><table className="tbl"><thead><tr><th>Name</th><th>Phone</th><th>Address</th><th className="r">Credit limit</th><th className="r">Due</th><th>Status</th><th /></tr></thead><tbody>
+          {rows.map((c) => { const due = customerDue(d, c.id), od = customerOverdue(d, c.id); return (
+            <tr key={c.id}><td className="text-zinc-100 font-medium">{c.name}</td><td>{c.phone}</td><td className="text-zinc-500">{c.address}</td><td className="r">{money(c.creditLimit)}</td>
+              <td className={'r ' + (due > 0 ? 'text-red-300' : '')}>{money(due)}</td>
+              <td>{od > 0 ? <Badge tone="red">Overdue</Badge> : due > 0 ? <Badge tone="yellow">Has due</Badge> : <Badge tone="green">Clear</Badge>}</td>
+              <td className="text-right whitespace-nowrap"><Button size="sm" variant="ghost" onClick={() => setView(c)}>Ledger</Button><Button size="sm" variant="ghost" onClick={() => setEdit(c)}>Edit</Button>
+                {due > 0 && <Button size="sm" variant="outline" onClick={() => go('baki', { customerId: c.id })}>Receive</Button>}</td></tr>) })}
+        </tbody></table>{!rows.length && <Empty>No customers match</Empty>}</div>
+      </Card>
+      {edit && <CustomerForm c={edit === 'new' ? undefined : edit} onClose={() => setEdit(null)} />}
+      {view && <Ledger c={view} onClose={() => setView(null)} />}
+    </>
+  )
+}
+
+function Ledger({ c, onClose }: { c: Customer; onClose: () => void }) {
+  const d = useDB()
+  const mine = d.sales.filter((s) => s.customerId === c.id && s.status === 'completed')
+  const ok = new Set(mine.map((s) => s.id))
+  const inv = (id: string | null) => d.sales.find((s) => s.id === id)?.invoice ?? ''
+  const entries: { date: string; label: string; debit: number; credit: number }[] = [
+    ...d.openings.filter((o) => o.customerId === c.id).map((o) => ({ date: o.date, label: 'Opening balance', debit: o.amount, credit: 0 })),
+    ...mine.map((s) => ({ date: s.date, label: `${s.invoice} billed`, debit: s.total, credit: 0 })),
+    ...d.returns.filter((r) => ok.has(r.saleId)).map((r) => ({ date: r.date, label: `Return on ${inv(r.saleId)}`, debit: 0, credit: r.amount })),
+    ...d.payments.filter((p) => p.customerId === c.id && (p.type === 'due' || (p.saleId && ok.has(p.saleId)))).map((p) => ({
+      date: p.date, label: p.type === 'due' ? `Payment received (${p.method})` : p.type === 'refund' ? `Refund ${inv(p.saleId)} (${p.method})` : `Paid at sale ${inv(p.saleId)} (${p.method})`,
+      debit: p.type === 'refund' ? p.amount : 0, credit: p.type === 'refund' ? 0 : p.amount })),
+  ].sort((a, b) => a.date.localeCompare(b.date))
+  let bal = 0
+  const all = entries.map((e) => ({ ...e, bal: (bal = r2(bal + e.debit - e.credit)) }))
+  const dues = openDues(d, c.id)
+  return (
+    <Modal wide title={`${c.name} · ledger`} onClose={onClose}>
+      <div className="grid grid-cols-3 gap-3 mb-4"><Stat label="Total due" value={money(customerDue(d, c.id))} tone="red" /><Stat label="Overdue" value={money(customerOverdue(d, c.id))} /><Stat label="Credit limit" value={money(c.creditLimit)} /></div>
+      <div className="text-[11px] uppercase text-zinc-500 mb-1">Outstanding</div>
+      <table className="tbl mb-4"><thead><tr><th>Ref</th><th>Date</th><th>Due date</th><th className="r">Remaining</th></tr></thead><tbody>
+        {dues.map((r) => <tr key={r.id}><td>{r.label}</td><td>{fmtDate(r.date)}</td><td>{r.dueDate ? fmtDate(r.dueDate) : '-'} {r.overdue && <Badge tone="red">Overdue</Badge>}</td><td className="r">{money(r.remaining)}</td></tr>)}
+        {!dues.length && <tr><td colSpan={4} className="text-zinc-600">No outstanding dues</td></tr>}</tbody></table>
+      <div className="text-[11px] uppercase text-zinc-500 mb-1">History</div>
+      <table className="tbl"><thead><tr><th>Date</th><th>Entry</th><th className="r">Debit</th><th className="r">Credit</th><th className="r">Balance</th></tr></thead><tbody>
+        {all.map((e, i) => <tr key={i}><td>{fmtTime(e.date)}</td><td>{e.label}</td><td className="r">{e.debit ? money(e.debit) : ''}</td><td className="r text-emerald-300">{e.credit ? money(e.credit) : ''}</td><td className="r">{money(e.bal)}</td></tr>)}</tbody></table>
+    </Modal>
+  )
+}
+
+export function Baki() {
+  const d = useDB(); const { user, run, params } = useApp()
+  const [sel, setSel] = useState(params.customerId ?? ''), [q, setQ] = useState('')
+  const [cash, setCash] = useState(0), [bkash, setBkash] = useState(0), [alloc, setAlloc] = useState<Record<string, number>>({}), [note, setNote] = useState('')
+  const list = d.customers.map((c) => ({ c, due: customerDue(d, c.id), od: customerOverdue(d, c.id) })).filter((x) => x.due > 0 && (!q || (x.c.name + x.c.phone).toLowerCase().includes(q.toLowerCase()))).sort((a, b) => b.od - a.od || b.due - a.due)
+  const cust = d.customers.find((c) => c.id === sel)
+  const dues = cust ? openDues(d, cust.id) : []
+  const total = r2(cash + bkash)
+  const allocated = r2(Object.values(alloc).reduce((s, v) => s + (v || 0), 0))
+  const choose = (id: string) => { setSel(id); setAlloc({}); setCash(0); setBkash(0) }
+  const auto = () => { const a = autoAllocate(d, sel, total); setAlloc(Object.fromEntries(a.map((x) => [x.targetId, x.amount]))) }
+  const submit = () => {
+    const allocations = dues.filter((r) => alloc[r.id] > 0).map((r) => ({ targetType: r.type, targetId: r.id, amount: alloc[r.id] }))
+    if (run(() => api.receivePayment({ customerId: sel, cash, bkash, allocations, userId: user.id, note }), 'Payment recorded')) { setAlloc({}); setCash(0); setBkash(0); setNote('') }
+  }
+  return (
+    <>
+      <PageHeader title="Baki Khata" sub="Customer dues and payment allocation" />
+      <div className="grid grid-cols-3 gap-3 mb-4">
+        <Stat label="Total outstanding" value={money(totalDue(d))} tone="red" icon={<Wallet size={15} />} />
+        <Stat label="Customers with due" value={String(list.length)} />
+        <Stat label="Overdue amount" value={money(d.customers.reduce((s, c) => s + customerOverdue(d, c.id), 0))} tone="orange" />
+      </div>
+      <div className="grid grid-cols-[360px_1fr] gap-3">
+        <Card className="max-h-[calc(100vh-15rem)] flex flex-col">
+          <div className="p-3 border-b border-white/8"><input className={inputCls} placeholder="Search…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+          <div className="overflow-auto">{list.map(({ c, due, od }) => (
+            <button key={c.id} onClick={() => choose(c.id)} className={'w-full text-left px-4 py-2.5 border-b border-white/5 flex justify-between items-center hover:bg-white/3 ' + (sel === c.id ? 'bg-brand/10' : '')}>
+              <div><div className="text-zinc-100">{c.name}</div><div className="text-[11px] text-zinc-500">{c.phone}</div></div>
+              <div className="text-right"><div className="text-red-300 tabular-nums">{money(due)}</div>{od > 0 && <Badge tone="red">Overdue {money(od)}</Badge>}</div>
+            </button>))}{!list.length && <Empty>No outstanding dues</Empty>}</div>
+        </Card>
+        <Card className="p-4">
+          {!cust ? <Empty>Select a customer to receive a payment</Empty> : (
+            <>
+              <div className="flex justify-between items-start mb-3"><div><div className="text-white font-semibold">{cust.name}</div><div className="text-xs text-zinc-500">{cust.phone}</div></div><div className="text-right text-xs text-zinc-500">Total due<div className="text-xl text-red-300 font-semibold">{money(customerDue(d, cust.id))}</div></div></div>
+              <div className="grid grid-cols-3 gap-2 mb-3 items-end">
+                <Field label="Cash received"><input type="number" min="0" step="any" className={inputCls} value={cash || ''} onChange={(e) => setCash(Number(e.target.value))} /></Field>
+                <Field label="bKash received"><input type="number" min="0" step="any" className={inputCls} value={bkash || ''} onChange={(e) => setBkash(Number(e.target.value))} /></Field>
+                <Button variant="outline" onClick={auto} disabled={total <= 0}>Auto-allocate (oldest first)</Button>
+              </div>
+              <table className="tbl mb-3"><thead><tr><th>Ref</th><th>Date</th><th>Due date</th><th className="r">Remaining</th><th className="r w-32">Allocate</th></tr></thead><tbody>
+                {dues.map((r) => (
+                  <tr key={r.id}><td>{r.label}</td><td>{fmtDate(r.date)}</td><td>{r.dueDate ? fmtDate(r.dueDate) : '-'} {r.overdue && <Badge tone="red">Overdue</Badge>}</td><td className="r">{money(r.remaining)}</td>
+                    <td className="r"><input type="number" min="0" max={r.remaining} step="any" value={alloc[r.id] || ''} onChange={(e) => setAlloc({ ...alloc, [r.id]: Number(e.target.value) })} className="w-24 h-7 rounded bg-[#0c0c0c] border border-white/10 text-right px-2 text-xs" /></td></tr>))}
+              </tbody></table>
+              <div className="flex items-center justify-between gap-3">
+                <input className={inputCls + ' max-w-xs'} placeholder="Note (optional)" value={note} onChange={(e) => setNote(e.target.value)} />
+                <div className="flex items-center gap-4 text-xs"><span className="text-zinc-500">Received {money(total)}</span><span className={Math.abs(allocated - total) < 0.005 ? 'text-emerald-300' : 'text-yellow-300'}>Allocated {money(allocated)}</span>
+                  <Button onClick={submit} disabled={total <= 0 || Math.abs(allocated - total) > 0.004}>Record payment</Button></div>
+              </div>
+            </>
+          )}
+        </Card>
+      </div>
+    </>
+  )
+}
+void dayKey
+
+
+========================================================================================
+FILE: src/pages/invoice.tsx
+========================================================================================
+import type { DB, Sale } from '@/lib/types'
+import { fmtTime, money, num, printHTML } from '@/lib/util'
+
+export function invoiceHTML(d: DB, s: Sale) {
+  const c = d.customers.find((x) => x.id === s.customerId)
+  const rows = s.items.map((i) => `<tr><td>${i.name}</td><td class="r">${num(i.qty)} ${i.unit}</td><td class="r">${money(i.price)}</td><td class="r">${money(i.amount)}</td></tr>`).join('')
+  return `<h1>${d.settings.shopName}</h1><div>${d.settings.address} | ${d.settings.phone}</div><p><b>${s.invoice}</b> &nbsp; ${fmtTime(s.date)}<br>Customer: ${c ? c.name + ' (' + c.phone + ')' : 'Walk-in'}${s.status === 'cancelled' ? '<br><b>CANCELLED</b>' : ''}</p>
+  <table><tr><th>Item</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Amount</th></tr>${rows}</table>
+  <p class="r">Subtotal: ${money(s.subtotal)}<br>Discount: -${money(s.discount)}<br>Returns: -${money(s.returnedAmount)}<br><b>Total: ${money(s.total)}</b><br>Paid: ${money(s.paidCash + s.paidBkash)} (Cash ${money(s.paidCash)}, bKash ${money(s.paidBkash)})<br><b>Due: ${money(s.due)}</b>${s.dueDate ? '<br>Due date: ' + s.dueDate : ''}</p><p>${d.settings.footer}</p>`
+}
+export const printInvoice = (d: DB, s: Sale) => printHTML(s.invoice, invoiceHTML(d, s))
+
+
+========================================================================================
+FILE: src/pages/dashboard.tsx
+========================================================================================
+import { Banknote, Receipt, TrendingUp, Wallet } from 'lucide-react'
+import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { useDB } from '@/lib/db'
+import { customerOverdue, notices, stats, stockOf, totalDue } from '@/lib/services'
+import { addDays, dayKey, fmtTime, money, num } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Empty, PageHeader, Stat } from '@/ui/kit'
+
+export const tip = { contentStyle: { background: '#161616', border: '1px solid #2a2a2a', borderRadius: 8, fontSize: 12 }, labelStyle: { color: '#aaa' } }
+
+export default function Dashboard() {
+  const d = useDB(); const { user, go } = useApp()
+  const today = dayKey(), m0 = today.slice(0, 8) + '01'
+  const t = stats(d, today, today), m = stats(d, m0, today)
+  const owner = user.role === 'owner'
+  const days = Array.from({ length: 14 }, (_, i) => addDays(today, i - 13)).map((k) => { const s = stats(d, k, k); return { day: k.slice(5), Sales: s.net, Profit: s.grossProfit } })
+  const top = new Map<string, number>()
+  for (const s of m.sales) for (const i of s.items) top.set(i.name, (top.get(i.name) ?? 0) + i.amount)
+  const topList = [...top.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6)
+  const low = d.products.filter((p) => p.reorderLevel > 0 && stockOf(d, p.id) <= p.reorderLevel).slice(0, 6)
+  const overdue = d.customers.map((c) => ({ c, o: customerOverdue(d, c.id) })).filter((x) => x.o > 0).sort((a, b) => b.o - a.o).slice(0, 6)
+  return (
+    <>
+      <PageHeader title={`Welcome, ${user.name}`} sub={new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}><Button onClick={() => go('pos')}>Open POS</Button></PageHeader>
+      <div className="grid grid-cols-5 gap-3 mb-3">
+        <Stat label="Today's net sales" value={money(t.net)} sub={`${t.sales.length} bills`} tone="orange" icon={<Receipt size={15} />} />
+        {owner ? <Stat label="Month net profit" value={money(m.netProfit)} sub={`Gross ${money(m.grossProfit)}`} tone="green" icon={<TrendingUp size={15} />} /> : <Stat label="Month net sales" value={money(m.net)} icon={<TrendingUp size={15} />} />}
+        <Stat label="Total baki (due)" value={money(totalDue(d))} tone="red" icon={<Wallet size={15} />} />
+        <Stat label="Today's expenses" value={money(t.expenses)} />
+        <Stat label="Cash in hand (all-time)" value={money(Object.values(d.payments).length ? stats(d, '2000-01-01', today).cash.net : 0)} icon={<Banknote size={15} />} />
+      </div>
+      <div className="grid grid-cols-3 gap-3 mb-3">
+        <Card className="col-span-2 p-4"><div className="text-sm font-semibold text-white mb-3">Last 14 days</div>
+          <div className="h-56"><ResponsiveContainer><AreaChart data={days}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#FF8A00" stopOpacity={0.5} /><stop offset="100%" stopColor="#FF8A00" stopOpacity={0} /></linearGradient></defs>
+            <CartesianGrid stroke="#222" vertical={false} /><XAxis dataKey="day" stroke="#555" fontSize={11} /><YAxis stroke="#555" fontSize={11} width={50} /><Tooltip {...tip} formatter={(v) => money(Number(v))} />
+            <Area dataKey="Sales" stroke="#FF8A00" fill="url(#g)" strokeWidth={2} />{owner && <Area dataKey="Profit" stroke="#34d399" fill="none" strokeWidth={2} />}</AreaChart></ResponsiveContainer></div></Card>
+        <Card className="p-4"><div className="text-sm font-semibold text-white mb-3">Top products (month)</div>
+          {topList.map(([n, v], i) => <div key={n} className="flex justify-between py-1.5 border-b border-white/5 text-xs"><span className="text-zinc-300">{i + 1}. {n}</span><span className="tabular-nums">{money(v)}</span></div>)}{!topList.length && <Empty>No sales yet</Empty>}</Card>
+      </div>
+      <div className="grid grid-cols-3 gap-3">
+        <Card className="p-4"><div className="text-sm font-semibold text-white mb-2">Recent sales</div>
+          {d.sales.slice(0, 6).map((s) => <div key={s.id} className="flex justify-between py-1.5 border-b border-white/5 text-xs"><span><span className="text-zinc-200">{s.invoice}</span> <span className="text-zinc-600">{fmtTime(s.date)}</span></span><span className="tabular-nums">{money(s.total)}</span></div>)}</Card>
+        <Card className="p-4"><div className="text-sm font-semibold text-white mb-2">Low stock</div>
+          {low.map((p) => <div key={p.id} className="flex justify-between py-1.5 border-b border-white/5 text-xs"><span className="text-zinc-300">{p.name}</span><Badge tone="yellow">{num(stockOf(d, p.id))} {p.unit}</Badge></div>)}{!low.length && <Empty>Stock levels are healthy</Empty>}</Card>
+        <Card className="p-4"><div className="text-sm font-semibold text-white mb-2">Overdue customers <span className="text-zinc-600 font-normal">({notices(d).filter((n) => n.kind === 'overdue').length})</span></div>
+          {overdue.map(({ c, o }) => <div key={c.id} className="flex justify-between py-1.5 border-b border-white/5 text-xs"><span className="text-zinc-300">{c.name}</span><span className="text-red-300 tabular-nums">{money(o)}</span></div>)}{!overdue.length && <Empty>No overdue dues</Empty>}</Card>
+      </div>
+    </>
+  )
+}
+
+
+========================================================================================
+FILE: src/pages/sales.tsx
+========================================================================================
+import { useState } from 'react'
+import { Eye, Printer, Search } from 'lucide-react'
+import { useDB } from '@/lib/db'
+import { api } from '@/lib/api'
+import { dayKey, fmtTime, money, num, r2 } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Empty, Field, Modal, PageHeader, inputCls } from '@/ui/kit'
+import { printInvoice } from './invoice'
+import type { Method, Sale } from '@/lib/types'
+
+function ReturnDialog({ sale, onClose }: { sale: Sale; onClose: () => void }) {
+  const { user, run, authorize } = useApp()
+  const [qty, setQty] = useState<Record<number, number>>({}), [method, setMethod] = useState<Method>('cash'), [reason, setReason] = useState('')
+  const ratio = sale.subtotal > 0 ? sale.total / sale.subtotal : 1
+  const est = r2(sale.items.reduce((s, it, i) => s + (qty[i] || 0) * (it.amount / it.qty) * ratio, 0))
+  return (
+    <Modal wide title={`Return items · ${sale.invoice}`} onClose={onClose} footer={<Button disabled={est <= 0 || !reason.trim()} onClick={async () => {
+      const o = await authorize('Processing a return requires owner approval.'); if (!o) return
+      if (run(() => api.returnItems(sale.id, sale.items.map((_, i) => ({ index: i, qty: qty[i] || 0 })), method, reason, user.id, o.id), 'Return processed')) onClose()
+    }}>Process return · {money(est)}</Button>}>
+      <table className="tbl mb-3"><thead><tr><th>Item</th><th className="r">Sold</th><th className="r">Returned</th><th className="r">Return qty</th></tr></thead><tbody>
+        {sale.items.map((it, i) => { const left = r2(it.qty - it.returnedQty); return <tr key={i}><td>{it.name}</td><td className="r">{num(it.qty)} {it.unit}</td><td className="r">{num(it.returnedQty)}</td>
+          <td className="r"><input type="number" min="0" max={left} step="any" disabled={left <= 0} value={qty[i] || ''} onChange={(e) => setQty({ ...qty, [i]: Math.min(left, Number(e.target.value)) })} className="w-20 h-7 rounded bg-[#0c0c0c] border border-white/10 text-right px-2 text-xs" /></td></tr> })}</tbody></table>
+      <div className="grid grid-cols-2 gap-3"><Field label="Refund method (if sale is already paid)"><select className={inputCls} value={method} onChange={(e) => setMethod(e.target.value as Method)}><option value="cash">Cash</option><option value="bkash">bKash</option></select></Field>
+        <Field label="Reason"><input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} /></Field></div>
+      <p className="text-[11px] text-zinc-500 mt-2">Any outstanding due on this sale is reduced first; the remainder is refunded. Stock returns to the original batches.</p>
+    </Modal>
+  )
+}
+
+export function SalesHistory() {
+  const d = useDB(); const { user, authorize, run, go } = useApp()
+  const [q, setQ] = useState(''), [from, setFrom] = useState(''), [to, setTo] = useState(''), [st, setSt] = useState('all')
+  const [view, setView] = useState<string | null>(null), [ret, setRet] = useState<Sale | null>(null), [cancel, setCancel] = useState<Sale | null>(null), [reason, setReason] = useState('')
+  const cn = (id: string | null) => d.customers.find((c) => c.id === id)?.name ?? 'Walk-in'
+  const rows = d.sales.filter((s) => (!q || (s.invoice + cn(s.customerId)).toLowerCase().includes(q.toLowerCase())) && (!from || dayKey(s.date) >= from) && (!to || dayKey(s.date) <= to) &&
+    (st === 'all' || (st === 'cancelled' ? s.status === 'cancelled' : s.status === 'completed' && (st === 'due' ? s.due > 0 : s.due <= 0))))
+  const cur = d.sales.find((s) => s.id === view)
+  return (
+    <>
+      <PageHeader title="Sales History" sub={`${rows.length} sales`} />
+      <Card>
+        <div className="p-3 border-b border-white/8 flex gap-2 items-center">
+          <div className="relative w-64"><Search size={14} className="absolute left-3 top-2.5 text-zinc-500" /><input className={inputCls + ' pl-8'} placeholder="Invoice or customer" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+          <input type="date" className={inputCls + ' w-36'} value={from} onChange={(e) => setFrom(e.target.value)} /><span className="text-zinc-600">to</span><input type="date" className={inputCls + ' w-36'} value={to} onChange={(e) => setTo(e.target.value)} />
+          <select className={inputCls + ' w-36'} value={st} onChange={(e) => setSt(e.target.value)}><option value="all">All</option><option value="paid">Fully paid</option><option value="due">With due</option><option value="cancelled">Cancelled</option></select>
+        </div>
+        <div className="overflow-auto max-h-[calc(100vh-12rem)]"><table className="tbl"><thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th className="r">Total</th><th className="r">Paid</th><th className="r">Due</th><th>Status</th><th /></tr></thead><tbody>
+          {rows.map((s) => (
+            <tr key={s.id}><td className="text-zinc-100">{s.invoice}</td><td>{fmtTime(s.date)}</td><td>{cn(s.customerId)}</td><td className="r">{money(s.total)}</td><td className="r">{money(s.paidCash + s.paidBkash)}</td><td className={'r ' + (s.due > 0 ? 'text-red-300' : '')}>{money(s.due)}</td>
+              <td>{s.status === 'cancelled' ? <Badge tone="red">Cancelled</Badge> : s.due > 0 ? <Badge tone="yellow">Due</Badge> : <Badge tone="green">Paid</Badge>} {s.returnedAmount > 0 && <Badge tone="blue">Returned</Badge>}</td>
+              <td className="text-right"><Button size="sm" variant="ghost" onClick={() => setView(s.id)}><Eye size={13} />View</Button></td></tr>))}
+        </tbody></table>{!rows.length && <Empty>No sales match</Empty>}</div>
+      </Card>
+
+      {cur && !ret && !cancel && (
+        <Modal wide title={`${cur.invoice} · ${cn(cur.customerId)}`} onClose={() => setView(null)} footer={<>
+          <Button variant="outline" onClick={() => printInvoice(d, cur)}><Printer size={14} />Print / PDF</Button>
+          {cur.status === 'completed' && <>
+            <Button variant="outline" onClick={async () => { if (await authorize('Editing a sale requires owner approval.')) { if (cur.returnedAmount > 0 || d.allocations.some((a) => a.targetId === cur.id)) return run(() => { throw new Error('This sale has returns or later payments and cannot be edited') }); go('pos', { editSale: cur.id }) } }}>Edit</Button>
+            <Button variant="outline" onClick={() => setRet(cur)}>Return items</Button>
+            <Button variant="danger" onClick={() => { setCancel(cur); setReason('') }}>Cancel sale</Button></>}
+        </>}>
+          <div className="grid grid-cols-4 gap-3 mb-4 text-xs">
+            {[['Date', fmtTime(cur.date)], ['Cashier', d.users.find((u) => u.id === cur.userId)?.name ?? '-'], ['Due date', cur.dueDate ?? '-'], ['Status', cur.status]].map(([a, b]) => <div key={a}><div className="text-zinc-500 uppercase text-[10px]">{a}</div><div className="text-zinc-100">{b}</div></div>)}
+          </div>
+          <table className="tbl mb-3"><thead><tr><th>Item</th><th className="r">Qty</th><th className="r">Price</th><th className="r">Amount</th><th className="r">Returned</th><th>Batches (FIFO)</th></tr></thead><tbody>
+            {cur.items.map((i, k) => <tr key={k}><td>{i.name}</td><td className="r">{num(i.qty)} {i.unit}</td><td className="r">{money(i.price)}</td><td className="r">{money(i.amount)}</td><td className="r">{i.returnedQty ? num(i.returnedQty) : ''}</td><td className="text-zinc-500">{i.batches.map((b) => `${d.batches.find((x) => x.id === b.batchId)?.batchNo}×${num(b.qty)}`).join(', ')}</td></tr>)}</tbody></table>
+          <div className="ml-auto w-64 text-xs space-y-1">
+            {[['Subtotal', cur.subtotal], ['Discount', -cur.discount], ['Returns', -cur.returnedAmount], ['Total', cur.total], ['Paid cash', cur.paidCash], ['Paid bKash', cur.paidBkash], ['Due', cur.due]].map(([a, b]) => <div key={a as string} className="flex justify-between"><span className="text-zinc-500">{a}</span><span className="tabular-nums text-zinc-100">{money(b as number)}</span></div>)}
+          </div>
+          {cur.cancelReason && <div className="mt-3 text-red-300 text-xs">Cancelled: {cur.cancelReason}</div>}
+        </Modal>
+      )}
+      {ret && <ReturnDialog sale={ret} onClose={() => setRet(null)} />}
+      {cancel && <Modal title={`Cancel ${cancel.invoice}`} onClose={() => setCancel(null)} footer={<Button variant="danger" onClick={async () => {
+        const o = await authorize('Cancelling a sale requires owner approval.'); if (!o) return
+        if (run(() => api.cancelSale(cancel.id, user.id, reason, o.id), 'Sale cancelled')) { setCancel(null); setView(null) }
+      }}>Confirm cancellation</Button>}>
+        <p className="text-xs text-zinc-400 mb-3">Stock is restored to its batches and any amount paid ({money(cancel.paidCash + cancel.paidBkash)}) is refunded.</p>
+        <Field label="Reason"><input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} /></Field></Modal>}
+    </>
+  )
+}
+
+export function Returns() {
+  const d = useDB(); const [q, setQ] = useState(''), [sale, setSale] = useState<Sale | null>(null)
+  const found = q.trim() ? d.sales.filter((s) => s.status === 'completed' && s.invoice.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 6) : []
+  return (
+    <>
+      <PageHeader title="Returns & Refunds" sub={`${d.returns.length} returns`} />
+      <Card className="p-3 mb-3"><div className="text-[11px] uppercase text-zinc-500 mb-1">Start a return - find invoice</div>
+        <input className={inputCls + ' max-w-sm'} placeholder="INV-00012" value={q} onChange={(e) => setQ(e.target.value)} />
+        <div className="mt-2 flex gap-2 flex-wrap">{found.map((s) => <Button key={s.id} variant="outline" size="sm" onClick={() => setSale(s)}>{s.invoice} · {money(s.total)}</Button>)}</div></Card>
+      <Card className="overflow-auto max-h-[calc(100vh-14rem)]"><table className="tbl"><thead><tr><th>Date</th><th>Invoice</th><th>Items</th><th className="r">Value</th><th className="r">Applied to due</th><th className="r">Refunded</th><th>Reason</th></tr></thead><tbody>
+        {d.returns.map((r) => <tr key={r.id}><td>{fmtTime(r.date)}</td><td>{d.sales.find((s) => s.id === r.saleId)?.invoice}</td><td>{r.items.map((i) => `${i.name} ×${num(i.qty)}`).join(', ')}</td><td className="r">{money(r.amount)}</td><td className="r">{money(r.creditApplied)}</td><td className="r">{money(r.refunded)} {r.refunded > 0 && <span className="text-zinc-500">({r.refundMethod})</span>}</td><td className="text-zinc-500">{r.reason}</td></tr>)}</tbody></table>
+        {!d.returns.length && <Empty>No returns yet</Empty>}</Card>
+      {sale && <ReturnDialog sale={sale} onClose={() => setSale(null)} />}
+    </>
+  )
+}
+
+
+========================================================================================
+FILE: src/pages/money.tsx
+========================================================================================
+import { useState } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { z } from 'zod'
+import { Plus, Trash2 } from 'lucide-react'
+import { useDB } from '@/lib/db'
+import { api } from '@/lib/api'
+import { stats } from '@/lib/services'
+import { dayKey, fmtTime, money, r2, addDays } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Empty, Field, Modal, PageHeader, Stat, inputCls } from '@/ui/kit'
+
+export const EXPENSE_CATS = ['Rent', 'Electricity', 'Salary', 'Transport', 'Packaging', 'Tea & Snacks', 'Maintenance', 'Internet', 'Other']
+const schema = z.object({ category: z.string().min(1), description: z.string().trim().min(2, 'Add a short description'), amount: z.number({ error: 'Enter an amount' }).positive('Must be > 0'), method: z.enum(['cash', 'bkash']), date: z.string().min(1) })
+
+export function Expenses() {
+  const d = useDB(); const { user, run, authorize } = useApp()
+  const [open, setOpen] = useState(false), [from, setFrom] = useState(dayKey().slice(0, 8) + '01'), [to, setTo] = useState(dayKey())
+  const f = useForm<z.infer<typeof schema>>({ resolver: zodResolver(schema), defaultValues: { category: 'Rent', description: '', amount: undefined as unknown as number, method: 'cash', date: dayKey() } })
+  const rows = d.expenses.filter((e) => dayKey(e.date) >= from && dayKey(e.date) <= to).sort((a, b) => b.date.localeCompare(a.date))
+  const total = r2(rows.reduce((s, e) => s + e.amount, 0))
+  const by = (m: string) => r2(rows.filter((e) => e.method === m).reduce((s, e) => s + e.amount, 0))
+  const er = f.formState.errors
+  return (
+    <>
+      <PageHeader title="Expenses" sub="Paid from cash or bKash"><Button onClick={() => setOpen(true)}><Plus size={14} />Add expense</Button></PageHeader>
+      <div className="grid grid-cols-3 gap-3 mb-3"><Stat label="Total (period)" value={money(total)} tone="orange" /><Stat label="Paid by cash" value={money(by('cash'))} /><Stat label="Paid by bKash" value={money(by('bkash'))} /></div>
+      <Card>
+        <div className="p-3 border-b border-white/8 flex gap-2 items-center"><input type="date" className={inputCls + ' w-36'} value={from} onChange={(e) => setFrom(e.target.value)} /><span className="text-zinc-600">to</span><input type="date" className={inputCls + ' w-36'} value={to} onChange={(e) => setTo(e.target.value)} /></div>
+        <div className="overflow-auto max-h-[calc(100vh-17rem)]"><table className="tbl"><thead><tr><th>Date</th><th>Category</th><th>Description</th><th>Method</th><th>By</th><th className="r">Amount</th><th /></tr></thead><tbody>
+          {rows.map((e) => <tr key={e.id}><td>{fmtTime(e.date)}</td><td><Badge tone="orange">{e.category}</Badge></td><td>{e.description}</td><td>{e.method === 'cash' ? 'Cash' : 'bKash'}</td><td className="text-zinc-500">{d.users.find((u) => u.id === e.userId)?.name}</td><td className="r">{money(e.amount)}</td>
+            <td className="text-right"><button className="text-zinc-600 hover:text-red-400" onClick={async () => { const o = await authorize('Deleting an expense requires owner approval.'); if (o) run(() => api.deleteExpense(e.id, o.id), 'Expense deleted') }}><Trash2 size={13} /></button></td></tr>)}</tbody></table>{!rows.length && <Empty>No expenses in this period</Empty>}</div>
+      </Card>
+      {open && <Modal title="Add expense" onClose={() => setOpen(false)}>
+        <form className="grid grid-cols-2 gap-3" onSubmit={f.handleSubmit((v) => { const now = new Date(); const date = v.date === dayKey() ? now.toISOString() : new Date(v.date + 'T12:00:00').toISOString(); if (run(() => api.addExpense(user.id, { ...v, date }), 'Expense saved')) { setOpen(false); f.reset() } })}>
+          <Field label="Category"><select className={inputCls} {...f.register('category')}>{EXPENSE_CATS.map((c) => <option key={c}>{c}</option>)}</select></Field>
+          <Field label="Date" error={er.date?.message}><input type="date" max={dayKey()} className={inputCls} {...f.register('date')} /></Field>
+          <Field label="Description" className="col-span-2" error={er.description?.message}><input className={inputCls} {...f.register('description')} /></Field>
+          <Field label="Amount (৳)" error={er.amount?.message}><input type="number" step="any" className={inputCls} {...f.register('amount', { valueAsNumber: true })} /></Field>
+          <Field label="Paid via"><select className={inputCls} {...f.register('method')}><option value="cash">Cash</option><option value="bkash">bKash</option></select></Field>
+          <div className="col-span-2 flex justify-end gap-2"><Button type="button" variant="ghost" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit">Save</Button></div>
+        </form></Modal>}
+    </>
+  )
+}
+
+export function CashSummary() {
+  const d = useDB(); const [day, setDay] = useState(dayKey())
+  const s = stats(d, day, day), before = stats(d, '2000-01-01', addDays(day, -1))
+  const tx = [
+    ...d.payments.filter((p) => dayKey(p.date) === day).map((p) => ({ date: p.date, label: p.type === 'sale' ? 'Sale receipt' : p.type === 'due' ? 'Due payment' : 'Refund', method: p.method, inn: p.type === 'refund' ? 0 : p.amount, out: p.type === 'refund' ? p.amount : 0 })),
+    ...d.expenses.filter((e) => dayKey(e.date) === day).map((e) => ({ date: e.date, label: `Expense: ${e.category}`, method: e.method, inn: 0, out: e.amount })),
+  ].sort((a, b) => a.date.localeCompare(b.date))
+  const col = (title: string, m: 'cash' | 'bkash') => (
+    <Card className="p-4"><div className="text-sm font-semibold text-white mb-3">{title}</div>
+      {[['Opening balance', before[m].net], ['Inflows', s[m].in], ['Outflows', -s[m].out]].map(([a, b]) => <div key={a as string} className="flex justify-between py-1 text-xs"><span className="text-zinc-500">{a}</span><span className="tabular-nums">{money(b as number)}</span></div>)}
+      <div className="flex justify-between pt-2 mt-1 border-t border-white/8 text-xs"><span className="text-zinc-400">Net movement</span><span className={'tabular-nums font-semibold ' + (s[m].net >= 0 ? 'text-emerald-300' : 'text-red-300')}>{money(s[m].net)}</span></div>
+      <div className="flex justify-between pt-1 text-sm"><span className="text-zinc-300">Closing balance</span><span className="tabular-nums font-bold text-brand">{money(before[m].net + s[m].net)}</span></div></Card>)
+  return (
+    <>
+      <PageHeader title="Daily Cash Summary" sub="Cash Net Movement = Inflows − Outflows"><input type="date" max={dayKey()} className={inputCls + ' w-40'} value={day} onChange={(e) => setDay(e.target.value)} /></PageHeader>
+      <div className="grid grid-cols-4 gap-3 mb-3">{col('Cash drawer', 'cash')}{col('bKash', 'bkash')}
+        <Stat label="Net sales" value={money(s.net)} sub={`${s.sales.length} bills · discounts ${money(s.discounts)}`} tone="orange" />
+        <Stat label="Total net movement" value={money(s.cash.net + s.bkash.net)} sub={`Expenses ${money(s.expenses)}`} tone={s.cash.net + s.bkash.net >= 0 ? 'green' : 'red'} /></div>
+      <Card className="overflow-auto max-h-[calc(100vh-22rem)]"><table className="tbl"><thead><tr><th>Time</th><th>Entry</th><th>Method</th><th className="r">In</th><th className="r">Out</th></tr></thead><tbody>
+        {tx.map((t, i) => <tr key={i}><td>{fmtTime(t.date)}</td><td>{t.label}</td><td>{t.method === 'cash' ? 'Cash' : 'bKash'}</td><td className="r text-emerald-300">{t.inn ? money(t.inn) : ''}</td><td className="r text-red-300">{t.out ? money(t.out) : ''}</td></tr>)}</tbody></table>{!tx.length && <Empty>No cash movement on this day</Empty>}</Card>
+    </>
+  )
+}
+
+
+========================================================================================
+FILE: src/pages/reports.tsx
+========================================================================================
+import { useMemo, useState } from 'react'
+import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis, Legend } from 'recharts'
+import { FileDown, FileSpreadsheet, FileText } from 'lucide-react'
+import { useDB } from '@/lib/db'
+import { customerDue, customerOverdue, stats, stockOf } from '@/lib/services'
+import { addDays, dayKey, money, num, r2, exportCSV, exportExcel, exportPDF } from '@/lib/util'
+import { Button, Card, PageHeader, Stat, Tabs, inputCls } from '@/ui/kit'
+import { tip } from './dashboard'
+
+type Row = (string | number)[]
+const COLORS = ['#FF8A00', '#34d399', '#38bdf8', '#a78bfa', '#f472b6', '#facc15', '#fb7185', '#2dd4bf']
+
+export default function Reports() {
+  const d = useDB()
+  const [from, setFrom] = useState(addDays(dayKey(), -29)), [to, setTo] = useState(dayKey())
+  const [tab, setTab] = useState<'pl' | 'products' | 'customers' | 'stock' | 'expenses'>('pl')
+  const s = stats(d, from, to)
+
+  const trend = useMemo(() => {
+    const out = []; for (let k = from; k <= to && out.length < 120; k = addDays(k, 1)) { const x = stats(d, k, k); out.push({ day: k.slice(5), Sales: x.net, Expenses: x.expenses }) } return out
+  }, [d, from, to])
+  const byCat = new Map<string, number>(), byProd = new Map<string, { qty: number; amount: number; cost: number }>()
+  for (const sale of s.sales) for (const i of sale.items) {
+    const cat = d.categories.find((c) => c.id === d.products.find((p) => p.id === i.productId)?.categoryId)?.name ?? 'Other'
+    byCat.set(cat, (byCat.get(cat) ?? 0) + i.amount)
+    const x = byProd.get(i.name) ?? { qty: 0, amount: 0, cost: 0 }
+    byProd.set(i.name, { qty: x.qty + i.qty - i.returnedQty, amount: x.amount + i.amount, cost: x.cost + i.cost })
+  }
+  const expBy = new Map<string, number>(); for (const e of d.expenses.filter((e) => dayKey(e.date) >= from && dayKey(e.date) <= to)) expBy.set(e.category, (expBy.get(e.category) ?? 0) + e.amount)
+
+  const tables: Record<typeof tab, { title: string; head: string[]; rows: Row[] }> = {
+    pl: { title: 'Profit & Loss', head: ['Item', 'Amount'], rows: [['Gross sales', s.gross], ['Discounts', -s.discounts], ['Returns', -s.returnsAmount], ['Net sales', s.net], ['COGS', -s.cogs], ['Gross profit', s.grossProfit], ['Expenses', -s.expenses], ['Net profit', s.netProfit], ['Cash net movement', s.cash.net], ['bKash net movement', s.bkash.net]] },
+    products: { title: 'Product sales', head: ['Product', 'Qty sold (net)', 'Sales', 'COGS', 'Margin'], rows: [...byProd.entries()].sort((a, b) => b[1].amount - a[1].amount).map(([n, v]) => [n, num(v.qty), r2(v.amount), r2(v.cost), r2(v.amount - v.cost)]) },
+    customers: { title: 'Customer dues', head: ['Customer', 'Phone', 'Credit limit', 'Total due', 'Overdue'], rows: d.customers.map((c) => [c.name, c.phone, c.creditLimit, customerDue(d, c.id), customerOverdue(d, c.id)] as Row).filter((r) => (r[3] as number) > 0).sort((a, b) => (b[3] as number) - (a[3] as number)) },
+    stock: { title: 'Inventory valuation', head: ['Product', 'Stock', 'Unit', 'Cost value', 'Retail value'], rows: d.products.map((p) => { const bs = d.batches.filter((b) => b.productId === p.id); return [p.name, stockOf(d, p.id), p.unit, r2(bs.reduce((a, b) => a + b.qty * b.cost, 0)), r2(bs.reduce((a, b) => a + b.qty * b.price, 0))] as Row }) },
+    expenses: { title: 'Expenses by category', head: ['Category', 'Amount'], rows: [...expBy.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, r2(v)]) },
+  }
+  const t = tables[tab]
+  const file = `${t.title.replace(/\W+/g, '_')}_${from}_${to}`
+  const data: Row[] = [t.head, ...t.rows]
+  const isMoney = (h: string) => /amount|sales|cogs|margin|due|overdue|limit|value|^item$/i.test(h)
+  return (
+    <>
+      <PageHeader title="Reports & Analytics" sub="Net Sales = Gross − Discounts − Returns · Net Profit = Gross Profit − Expenses">
+        <input type="date" className={inputCls + ' w-36'} value={from} onChange={(e) => setFrom(e.target.value)} /><span className="text-zinc-600">to</span><input type="date" className={inputCls + ' w-36'} value={to} onChange={(e) => setTo(e.target.value)} />
+      </PageHeader>
+      <div className="grid grid-cols-5 gap-3 mb-3">
+        <Stat label="Gross sales" value={money(s.gross)} /><Stat label="Net sales" value={money(s.net)} tone="orange" sub={`Disc ${money(s.discounts)} · Ret ${money(s.returnsAmount)}`} />
+        <Stat label="Gross profit" value={money(s.grossProfit)} sub={`COGS ${money(s.cogs)}`} /><Stat label="Expenses" value={money(s.expenses)} /><Stat label="Net profit" value={money(s.netProfit)} tone={s.netProfit >= 0 ? 'green' : 'red'} />
+      </div>
+      <div className="grid grid-cols-3 gap-3 mb-3">
+        <Card className="col-span-2 p-4"><div className="text-sm font-semibold text-white mb-2">Net sales vs expenses</div><div className="h-52"><ResponsiveContainer><BarChart data={trend}><CartesianGrid stroke="#222" vertical={false} /><XAxis dataKey="day" stroke="#555" fontSize={10} interval="preserveStartEnd" /><YAxis stroke="#555" fontSize={11} width={50} /><Tooltip {...tip} formatter={(v) => money(Number(v))} /><Legend /><Bar dataKey="Sales" fill="#FF8A00" radius={[3, 3, 0, 0]} /><Bar dataKey="Expenses" fill="#52525b" radius={[3, 3, 0, 0]} /></BarChart></ResponsiveContainer></div></Card>
+        <Card className="p-4"><div className="text-sm font-semibold text-white mb-2">Sales by category</div><div className="h-52"><ResponsiveContainer><PieChart><Pie data={[...byCat.entries()].map(([name, value]) => ({ name, value: r2(value) }))} dataKey="value" innerRadius={45} outerRadius={75} stroke="none">{[...byCat.keys()].map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}</Pie><Tooltip {...tip} formatter={(v) => money(Number(v))} /></PieChart></ResponsiveContainer></div></Card>
+      </div>
+      <div className="flex items-center justify-between mb-3">
+        <Tabs value={tab} onChange={setTab} items={[{ id: 'pl', label: 'Profit & Loss' }, { id: 'products', label: 'Products' }, { id: 'customers', label: 'Customer dues' }, { id: 'stock', label: 'Inventory' }, { id: 'expenses', label: 'Expenses' }]} />
+        <div className="flex gap-2"><Button variant="outline" size="sm" onClick={() => exportCSV(file, data)}><FileText size={13} />CSV</Button><Button variant="outline" size="sm" onClick={() => exportExcel(file, data)}><FileSpreadsheet size={13} />Excel</Button><Button variant="outline" size="sm" onClick={() => exportPDF(`${t.title} (${from} to ${to})`, data)}><FileDown size={13} />PDF</Button></div>
+      </div>
+      <Card className="overflow-auto max-h-96"><table className="tbl"><thead><tr>{t.head.map((h, i) => <th key={h} className={i ? 'r' : ''}>{h}</th>)}</tr></thead><tbody>
+        {t.rows.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j} className={j ? 'r' : ''}>{typeof c === 'number' && isMoney(t.head[j]) ? money(c) : typeof c === 'number' ? num(c) : c}</td>)}</tr>)}</tbody></table></Card>
+    </>
+  )
+}
+
+
+========================================================================================
+FILE: src/pages/admin.tsx
+========================================================================================
+import { useRef, useState } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { z } from 'zod'
+import { AlertTriangle, Bell, Download, Plus, Upload } from 'lucide-react'
+import { useDB, replaceDB, resetDemo, getDB } from '@/lib/db'
+import { api } from '@/lib/api'
+import { notices } from '@/lib/services'
+import { fmtTime } from '@/lib/util'
+import { useApp } from '@/ctx'
+import { Badge, Button, Card, Empty, Field, Modal, PageHeader, inputCls } from '@/ui/kit'
+import type { DB, User } from '@/lib/types'
+
+export function Notifications() {
+  const d = useDB(); const { go } = useApp()
+  const all = notices(d); const unread = all.filter((n) => !d.meta.read.includes(n.key))
+  const tone = { low: 'yellow', expiring: 'yellow', expired: 'red', overdue: 'red', limit: 'orange' } as const
+  const dest = { low: 'inventory', expiring: 'inventory', expired: 'inventory', overdue: 'baki', limit: 'baki' } as const
+  return (
+    <>
+      <PageHeader title="Notifications" sub={`${unread.length} unread of ${all.length}`}><Button variant="outline" onClick={() => api.markRead(all.map((n) => n.key))}>Mark all read</Button></PageHeader>
+      <Card>{all.map((n) => { const read = d.meta.read.includes(n.key); return (
+        <div key={n.key} className={'flex items-center gap-3 px-4 py-3 border-b border-white/5 ' + (read ? 'opacity-50' : '')}>
+          <Bell size={14} className="text-brand" /><div className="flex-1"><div className="text-zinc-100 text-[13px]">{n.title}</div><div className="text-xs text-zinc-500">{n.detail}</div></div>
+          <Badge tone={tone[n.kind]}>{n.kind}</Badge><Button size="sm" variant="ghost" onClick={() => go(dest[n.kind])}>Open</Button>{!read && <Button size="sm" variant="ghost" onClick={() => api.markRead([n.key])}>Dismiss</Button>}
+        </div>) })}{!all.length && <Empty>All clear</Empty>}</Card>
+    </>
+  )
+}
+
+export function Logs() {
+  const d = useDB(); const [q, setQ] = useState('')
+  const rows = d.activity.filter((a) => !q || (a.action + a.detail + a.userName).toLowerCase().includes(q.toLowerCase())).slice(0, 400)
+  return (
+    <>
+      <PageHeader title="Activity Logs" sub="Who did what and when"><input className={inputCls + ' w-64'} placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} /></PageHeader>
+      <Card className="overflow-auto max-h-[calc(100vh-8rem)]"><table className="tbl"><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Detail</th></tr></thead><tbody>
+        {rows.map((a) => <tr key={a.id}><td className="whitespace-nowrap">{fmtTime(a.date)}</td><td>{a.userName}</td><td><Badge tone="orange">{a.action}</Badge></td><td className="text-zinc-400">{a.detail}</td></tr>)}</tbody></table></Card>
+    </>
+  )
+}
+
+const uSchema = z.object({ name: z.string().trim().min(2, 'Required'), username: z.string().trim().min(3, 'Min 3 chars'), password: z.string().min(6, 'Min 6 chars'), role: z.enum(['owner', 'cashier']), active: z.boolean() })
+function UserForm({ u, onClose }: { u?: User; onClose: () => void }) {
+  const { user, run } = useApp()
+  const f = useForm<z.infer<typeof uSchema>>({ resolver: zodResolver(uSchema), defaultValues: { name: u?.name ?? '', username: u?.username ?? '', password: u?.password ?? '', role: u?.role ?? 'cashier', active: u?.active ?? true } })
+  const e = f.formState.errors
+  return (
+    <Modal title={u ? 'Edit user' : 'New user'} onClose={onClose}>
+      <form className="grid grid-cols-2 gap-3" onSubmit={f.handleSubmit((v) => { if (run(() => api.saveUser(user.id, { ...v, id: u?.id }), 'User saved')) onClose() })}>
+        <Field label="Full name" error={e.name?.message}><input className={inputCls} {...f.register('name')} /></Field>
+        <Field label="Username" error={e.username?.message}><input className={inputCls} {...f.register('username')} /></Field>
+        <Field label="Password" error={e.password?.message}><input type="text" className={inputCls} {...f.register('password')} /></Field>
+        <Field label="Role"><select className={inputCls} {...f.register('role')}><option value="cashier">Cashier</option><option value="owner">Owner</option></select></Field>
+        <label className="col-span-2 flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" {...f.register('active')} />Account active</label>
+        <div className="col-span-2 flex justify-end gap-2"><Button type="button" variant="ghost" onClick={onClose}>Cancel</Button><Button type="submit">Save</Button></div>
+      </form>
+    </Modal>
+  )
+}
+export function Users() {
+  const d = useDB(); const [edit, setEdit] = useState<User | 'new' | null>(null)
+  return (
+    <>
+      <PageHeader title="Users" sub="Owner and cashier accounts"><Button onClick={() => setEdit('new')}><Plus size={14} />New user</Button></PageHeader>
+      <Card><table className="tbl"><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th /></tr></thead><tbody>
+        {d.users.map((u) => <tr key={u.id}><td className="text-zinc-100">{u.name}</td><td>{u.username}</td><td><Badge tone={u.role === 'owner' ? 'orange' : 'blue'}>{u.role}</Badge></td><td>{u.active ? <Badge tone="green">Active</Badge> : <Badge>Disabled</Badge>}</td><td className="text-right"><Button size="sm" variant="ghost" onClick={() => setEdit(u)}>Edit</Button></td></tr>)}</tbody></table></Card>
+      <p className="text-[11px] text-zinc-600 mt-3">Prototype note: passwords are stored in plain text in the browser database. Production (Electron + SQLite) should hash them.</p>
+      {edit && <UserForm u={edit === 'new' ? undefined : edit} onClose={() => setEdit(null)} />}
+    </>
+  )
+}
+
+export function SettingsPage() {
+  const d = useDB(); const { user, run } = useApp()
+  const [s, setS] = useState({ ...d.settings }), [cat, setCat] = useState(''), [unit, setUnit] = useState('')
+  const set = (k: keyof typeof s, v: string | number) => setS({ ...s, [k]: v })
+  return (
+    <>
+      <PageHeader title="Settings"><Button onClick={() => run(() => api.saveSettings(user.id, s), 'Settings saved')}>Save settings</Button></PageHeader>
+      <div className="grid grid-cols-2 gap-3">
+        <Card className="p-4 grid grid-cols-2 gap-3 content-start"><div className="col-span-2 text-sm font-semibold text-white">Shop</div>
+          <Field label="Shop name" className="col-span-2"><input className={inputCls} value={s.shopName} onChange={(e) => set('shopName', e.target.value)} /></Field>
+          <Field label="Address"><input className={inputCls} value={s.address} onChange={(e) => set('address', e.target.value)} /></Field>
+          <Field label="Phone"><input className={inputCls} value={s.phone} onChange={(e) => set('phone', e.target.value)} /></Field>
+          <Field label="Invoice footer" className="col-span-2"><input className={inputCls} value={s.footer} onChange={(e) => set('footer', e.target.value)} /></Field>
+          <Field label="Default credit days"><input type="number" min="0" className={inputCls} value={s.defaultCreditDays} onChange={(e) => set('defaultCreditDays', Number(e.target.value))} /></Field>
+          <Field label="Expiry warning (days)"><input type="number" min="0" className={inputCls} value={s.expiryWarnDays} onChange={(e) => set('expiryWarnDays', Number(e.target.value))} /></Field>
+          <Field label="Cashier max discount (%)"><input type="number" min="0" max="100" className={inputCls} value={s.cashierMaxDiscount} onChange={(e) => set('cashierMaxDiscount', Number(e.target.value))} /></Field>
+          <Field label="Currency"><input className={inputCls} value="BDT (৳)" disabled /></Field></Card>
+        <div className="space-y-3">
+          <Card className="p-4"><div className="text-sm font-semibold text-white mb-2">Categories</div><div className="flex flex-wrap gap-1.5 mb-3">{d.categories.map((c) => <Badge key={c.id}>{c.name}</Badge>)}</div>
+            <div className="flex gap-2"><input className={inputCls} placeholder="New category" value={cat} onChange={(e) => setCat(e.target.value)} /><Button variant="outline" onClick={() => run(() => { api.saveCategory(user.id, cat); setCat('') }, 'Category added')}>Add</Button></div></Card>
+          <Card className="p-4"><div className="text-sm font-semibold text-white mb-2">Units</div><div className="flex flex-wrap gap-1.5 mb-3">{d.settings.units.map((c) => <Badge key={c}>{c}</Badge>)}</div>
+            <div className="flex gap-2"><input className={inputCls} placeholder="New unit" value={unit} onChange={(e) => setUnit(e.target.value)} /><Button variant="outline" onClick={() => { const u = unit.trim(); if (u && !d.settings.units.includes(u)) { run(() => api.saveSettings(user.id, { units: [...d.settings.units, u] }), 'Unit added'); setUnit('') } }}>Add</Button></div></Card>
+        </div>
+      </div>
+    </>
+  )
+}
+
+export function Backup() {
+  const d = useDB(); const { user, run, toast } = useApp(); const file = useRef<HTMLInputElement>(null)
+  const [confirm, setConfirm] = useState<'restore' | 'reset' | null>(null), [pending, setPending] = useState<DB | null>(null)
+  const exportJSON = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(getDB())], { type: 'application/json' }))
+    const a = document.createElement('a'); a.href = url; a.download = `baki-khata-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(url)
+    api.log(user.id, 'Backup created', 'JSON export'); toast('Backup downloaded')
+  }
+  const onFile = async (f?: File) => {
+    if (!f) return
+    try {
+      const j = JSON.parse(await f.text()) as DB
+      if (!j.users || !j.sales || !j.products || !j.settings || !j.meta) throw new Error('Not a valid backup file')
+      setPending(j); setConfirm('restore')
+    } catch (e) { toast((e as Error).message, 'err') }
+  }
+  const counts: [string, number][] = [['Products', d.products.length], ['Customers', d.customers.length], ['Batches', d.batches.length], ['Sales', d.sales.length], ['Payments', d.payments.length], ['Expenses', d.expenses.length], ['Returns', d.returns.length]]
+  return (
+    <>
+      <PageHeader title="Backup & Restore" sub="All data lives in this browser's IndexedDB" />
+      <div className="grid grid-cols-3 gap-3 mb-3">
+        <Card className="p-4"><Download size={18} className="text-brand mb-2" /><div className="font-semibold text-white">Create backup</div><p className="text-xs text-zinc-500 my-2">Download every record as a JSON file.</p><Button onClick={exportJSON}>Download backup</Button></Card>
+        <Card className="p-4"><Upload size={18} className="text-brand mb-2" /><div className="font-semibold text-white">Restore backup</div><p className="text-xs text-zinc-500 my-2">Replaces all current data with a backup file.</p>
+          <input ref={file} type="file" accept=".json" hidden onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = '' }} /><Button variant="outline" onClick={() => file.current?.click()}>Choose file…</Button></Card>
+        <Card className="p-4"><AlertTriangle size={18} className="text-red-400 mb-2" /><div className="font-semibold text-white">Reset demo data</div><p className="text-xs text-zinc-500 my-2">Wipes everything and reloads the sample dataset.</p><Button variant="danger" onClick={() => setConfirm('reset')}>Reset…</Button></Card>
+      </div>
+      <Card className="p-4 grid grid-cols-7 gap-3">{counts.map(([k, v]) => <div key={k}><div className="text-[10px] uppercase text-zinc-500">{k}</div><div className="text-lg text-white font-semibold">{v}</div></div>)}</Card>
+      {confirm && <Modal title={confirm === 'restore' ? 'Restore backup?' : 'Reset to demo data?'} onClose={() => setConfirm(null)} footer={<><Button variant="ghost" onClick={() => setConfirm(null)}>Cancel</Button>
+        <Button variant="danger" onClick={async () => { await run(async () => { if (confirm === 'restore' && pending) await replaceDB(pending); else await resetDemo() }, 'Data replaced'); setConfirm(null); setPending(null) }}>Yes, replace all data</Button></>}>
+        <p className="text-sm text-zinc-300">All current data will be permanently replaced. Make a backup first if unsure. You may need to sign in again.</p></Modal>}
+    </>
+  )
+}
+
+
+========================================================================================
+REMAINING REQUIREMENTS — 3. PREMIUM INVOICE REDESIGN
+========================================================================================
+- Product name, quantity, unit price and amount.
+- Subtotal, discount and grand total.
+- Payment breakdown: Cash and bKash.
+- Total paid and remaining due.
+- Expected payment date, when applicable.
+- Professional footer and thank-you message.
+- A4 print-friendly layout.
+- PDF export through the existing mechanism.

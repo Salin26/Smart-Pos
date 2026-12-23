@@ -1,0 +1,6 @@
+{
+  "summary":  "Audit findings and recovery plan to restore the 4-role Owner/Admin/Manager/Cashier hierarchy, Owner Portal and Admin boundaries, and the complete Customers & Baki Khata module alongside the separated Regular Paid POS workflow without altering existing records or passwords.",
+  "updatedAt":  "2026-12-08T17:42:10.293299612Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

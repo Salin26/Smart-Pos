@@ -1,0 +1,13 @@
+# Security Summary
+
+- **Print Template HTML Injection Prevention (`src/pages/invoice.tsx`, `src/lib/util.ts`)**: `buildInvoiceHTML` and `buildDueCollectionReceiptHTML` previously interpolated `sale.invoiceNumber`, `receipt.receiptNo`, and `storeName` directly inside `<title>...</title>` before passing `{ raw: true }` to `printHTML()`. Added shared `escapeHtml()` escaping for `<title>` interpolation so special HTML characters cannot break out of `<title>` to execute scripts inside the print iframe.
+- **Cost & Margin Data Authorization Gating (`server/routes/financeReports.ts`)**: `/api/reports` previously exposed `purchasePricePaisa` (`defaultPurchasePricePaisa`) inside `inventoryValuation` and `lowStockItems` even when `canSeeProfit` was `false`. Gated `purchasePricePaisa` by `canSeeProfit ? p.defaultPurchasePricePaisa : null`, matching `/api/products` and `costValuePaisa`.
+- **Financial & Ledger Integrity Hardening (`server/routes/salesReturns.ts`, `server/routes/customersBaki.ts`, `server/routes/catalog.ts`, `server/routes/financeReports.ts`)**: Blocked cancelling sales with existing returns or Baki payment allocations, rejected invalid `targetSaleId` silently falling back to FIFO openings, enforced `YYYY-MM-DD` date validation across expense, sales due date, customer opening due date, Baki overview, and batch expiry endpoints, and mapped Prisma `P2003`/`P2025` errors cleanly to `400`/`404`.
+
+## PoC Verification
+
+1. **Print Title HTML Injection (`src/pages/invoice.tsx`)**: Passing `shopName: "Test</title><script>window.__xss=1</script>"` to `buildInvoiceHTML` and `buildDueCollectionReceiptHTML` renders `<title>INV-0001 — Test&lt;/title&gt;&lt;script&gt;window.__xss=1&lt;/script&gt;</title>` with zero unescaped `<script>` tags outside escaped text nodes.
+2. **Unauthorized Cost Disclosure (`GET /api/reports`)**: Requesting `/api/reports` as a user without `reports.profit` or `owner`/`admin` role returns `canSeeProfit: false`, `cogsPaisa: null`, `purchasePricePaisa: null`, and `costValuePaisa: null` across `inventoryValuation` and `lowStockItems`.
+3. **Baki Ledger Integrity (`POST /api/sales/:id/cancel` & `POST /api/customers/:id/collect`)**:
+   - Attempting `POST /api/customers/:id/collect` with a nonexistent or already-cleared `targetSaleId` returns HTTP `400` without altering balances or allocating to unrelated invoices.
+   - Attempting `POST /api/sales/:id/cancel` on a credit sale that already received a Baki payment allocation returns HTTP `400` (`Cannot cancel a sale that has returns or Baki due collection allocations`), preserving `openings.remainingAmountPaisa + completedSales.duePaisa === latestLedgerEntry.balanceAfterPaisa`.

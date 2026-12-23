@@ -1,0 +1,643 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Role {
+  id          String           @id @default(cuid())
+  name        String           @unique // 'owner' | 'admin' | 'manager' | 'cashier'
+  description String           @default("")
+  createdAt   DateTime         @default(now())
+  users       User[]
+  permissions RolePermission[]
+}
+
+model Permission {
+  id          String           @id @default(cuid())
+  code        String           @unique
+  description String           @default("")
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+model User {
+  id                       String                @id @default(cuid())
+  fullName                 String
+  username                 String                @unique
+  email                    String?               @unique
+  phone                    String                @default("")
+  passwordHash             String
+  passwordSalt             String
+  roleId                   String
+  role                     Role                  @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  isActive                 Boolean               @default(true)
+  mustChangePassword       Boolean               @default(false)
+  resetTokenHash           String?
+  resetTokenExpiresAt      DateTime?
+  lastLoginAt              DateTime?
+  createdAt                DateTime              @default(now())
+  updatedAt                DateTime              @updatedAt
+  sessions                 Session[]
+  purchases                Purchase[]
+  stockMovements           StockMovement[]
+  customerOpenings         CustomerOpening[]
+  salesAsCashier           Sale[]                @relation("SaleCashier")
+  salesAuthorized          Sale[]                @relation("SaleAuthorizer")
+  returnsProcessed         ReturnRecord[]        @relation("ReturnProcessor")
+  returnsAuthorized        ReturnRecord[]        @relation("ReturnAuthorizer")
+  payments                 Payment[]
+  ledgerEntries            CustomerLedgerEntry[]
+  expenses                 Expense[]
+  activityLogs             ActivityLog[]
+  purchaseReturnsProcessed   PurchaseReturn[]        @relation("PurchaseReturnProcessor")
+  backupHistories            BackupHistory[]
+  creditOverridesRequested   CreditOverrideRequest[] @relation("CreditOverrideRequester")
+  creditOverridesReviewed    CreditOverrideRequest[] @relation("CreditOverrideReviewer")
+
+  @@index([roleId])
+}
+
+model Session {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ipAddress String    @default("")
+  userAgent String    @default("")
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model LoginAttempt {
+  id            String    @id @default(cuid())
+  identifier    String    @unique
+  failedCount   Int       @default(0)
+  windowStartAt DateTime  @default(now())
+  lockedUntil   DateTime?
+  updatedAt     DateTime  @updatedAt
+}
+
+model SequenceCounter {
+  name  String @id
+  value Int    @default(0)
+}
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  isDemo    Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  products  Product[]
+}
+
+model Product {
+  id                        String               @id @default(cuid())
+  name                      String
+  sku                       String               @unique
+  barcode                   String?
+  categoryId                String?
+  category                  Category?            @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  brand                     String               @default("")
+  unit                      String               @default("pcs")
+  packageSize               String               @default("")
+  defaultPurchasePricePaisa Int                  @default(0)
+  defaultSellingPricePaisa  Int                  @default(0)
+  discountedPricePaisa      Int?
+  reorderLevelMilli         Int                  @default(5000)
+  description               String               @default("")
+  supplierName              String               @default("")
+  imageUrl                  String?
+  isDemo                    Boolean              @default(false)
+  isActive                  Boolean              @default(true)
+  createdAt                 DateTime             @default(now())
+  updatedAt                 DateTime             @updatedAt
+  batches                   InventoryBatch[]
+  purchaseItems             PurchaseItem[]
+  purchaseReturnItems       PurchaseReturnItem[]
+  stockMovements            StockMovement[]
+  saleItems                 SaleItem[]
+  returnItems               ReturnItem[]
+
+  @@index([name])
+  @@index([categoryId])
+  @@index([isActive])
+  @@index([isDemo])
+}
+
+model Supplier {
+  id                    String           @id @default(cuid())
+  name                  String
+  phone                 String           @default("")
+  email                 String           @default("")
+  address               String           @default("")
+  openingPayablePaisa   Int              @default(0)
+  openingRemainingPaisa Int              @default(0)
+  notes                 String           @default("")
+  isDemo                Boolean          @default(false)
+  isActive              Boolean          @default(true)
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+  purchases             Purchase[]
+  purchaseReturns       PurchaseReturn[]
+  payments              Payment[]
+
+  @@index([name])
+  @@index([phone])
+  @@index([isDemo])
+}
+
+model Purchase {
+  id              String              @id @default(cuid())
+  purchaseNo      String              @unique
+  clientRequestId String?             @unique
+  supplierId      String
+  supplier        Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  createdById     String
+  createdBy       User                @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  subtotalPaisa   Int
+  paidPaisa       Int                 @default(0)
+  duePaisa        Int                 @default(0)
+  returnedPaisa   Int                 @default(0)
+  status          String              @default("completed") // 'completed' | 'cancelled'
+  orderStatus     String              @default("received") // 'ordered' | 'received' | 'cancelled'
+  note            String              @default("")
+  isDemo          Boolean             @default(false)
+  purchasedAt     DateTime            @default(now())
+  createdAt       DateTime            @default(now())
+  items           PurchaseItem[]
+  purchaseReturns PurchaseReturn[]
+  payments        Payment[]
+  allocations     PaymentAllocation[]
+
+  @@index([supplierId, purchasedAt])
+  @@index([purchasedAt])
+  @@index([isDemo])
+}
+
+model PurchaseItem {
+  id                  String               @id @default(cuid())
+  purchaseId          String
+  purchase            Purchase             @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  productId           String
+  product             Product              @relation(fields: [productId], references: [id], onDelete: Restrict)
+  batchNo             String
+  qtyMilli            Int
+  returnedQtyMilli    Int                  @default(0)
+  unitCostPaisa       Int
+  sellingPricePaisa   Int
+  expiryDate          String?
+  lineTotalPaisa      Int
+  batch               InventoryBatch?
+  purchaseReturnItems PurchaseReturnItem[]
+
+  @@index([purchaseId])
+  @@index([productId])
+}
+
+model InventoryBatch {
+  id                String                @id @default(cuid())
+  productId         String
+  product           Product               @relation(fields: [productId], references: [id], onDelete: Restrict)
+  purchaseItemId    String?               @unique
+  purchaseItem      PurchaseItem?         @relation(fields: [purchaseItemId], references: [id], onDelete: Restrict)
+  batchNo           String
+  initialQtyMilli   Int
+  remainingQtyMilli Int
+  unitCostPaisa     Int
+  unitPricePaisa    Int
+  expiryDate        String?
+  isDemo            Boolean               @default(false)
+  receivedAt        DateTime              @default(now())
+  createdAt         DateTime              @default(now())
+  movements         StockMovement[]
+  saleAllocations   SaleBatchAllocation[]
+
+  @@index([productId, receivedAt])
+  @@index([expiryDate])
+  @@index([isDemo])
+}
+
+model StockMovement {
+  id                    String         @id @default(cuid())
+  productId             String
+  product               Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  batchId               String
+  batch                 InventoryBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  movementType          String         // 'purchase' | 'purchase_return' | 'sale' | 'return' | 'cancel' | 'stock_in' | 'stock_out' | 'adjustment' | 'edit'
+  deltaQtyMilli         Int
+  previousBatchQtyMilli Int
+  newBatchQtyMilli      Int
+  referenceType         String         @default("")
+  referenceId           String         @default("")
+  note                  String         @default("")
+  isDemo                Boolean        @default(false)
+  createdById           String?
+  createdBy             User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt             DateTime       @default(now())
+
+  @@index([productId, createdAt])
+  @@index([batchId, createdAt])
+  @@index([createdAt])
+  @@index([isDemo])
+}
+
+model Customer {
+  id               String                  @id @default(cuid())
+  name             String
+  phone            String                  @default("")
+  address          String                  @default("")
+  creditLimitPaisa Int                     @default(0)
+  creditDays       Int?
+  isDemo           Boolean                 @default(false)
+  isActive         Boolean                 @default(true)
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+  openings         CustomerOpening[]
+  sales            Sale[]
+  returns          ReturnRecord[]
+  payments         Payment[]
+  ledgerEntries    CustomerLedgerEntry[]
+  creditOverrides  CreditOverrideRequest[]
+
+  @@index([name])
+  @@index([phone])
+  @@index([isDemo])
+}
+
+model CreditOverrideRequest {
+  id                String    @id @default(cuid())
+  requestNo         String    @unique
+  customerId        String
+  customer          Customer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  requestedById     String
+  requestedBy       User      @relation("CreditOverrideRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  reviewedById      String?
+  reviewedBy        User?     @relation("CreditOverrideReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  saleId            String?
+  saleAmountPaisa   Int       @default(0)
+  paidAmountPaisa   Int       @default(0)
+  requestedDuePaisa Int
+  currentDuePaisa   Int       @default(0)
+  creditLimitPaisa  Int       @default(0)
+  projectedDuePaisa Int       @default(0)
+  excessAmountPaisa Int       @default(0)
+  reason            String    @default("")
+  status            String    @default("pending") // 'pending' | 'approved' | 'rejected' | 'used'
+  reviewNote        String    @default("")
+  expiresAt         DateTime?
+  reviewedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([customerId, status])
+  @@index([status, createdAt])
+  @@index([requestedById])
+}
+
+model CustomerOpening {
+  id                  String              @id @default(cuid())
+  customerId          String
+  customer            Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  originalAmountPaisa Int
+  remainingAmountPaisa Int
+  issuedDate          DateTime            @default(now())
+  dueDate             String
+  note                String              @default("Opening balance")
+  isDemo              Boolean             @default(false)
+  createdById         String?
+  createdBy           User?               @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt           DateTime            @default(now())
+  allocations         PaymentAllocation[]
+
+  @@index([customerId, remainingAmountPaisa])
+}
+
+model Sale {
+  id                String                @id @default(cuid())
+  invoiceNumber     String                @unique
+  saleType          String                @default("pos") // 'pos' | 'baki'
+  clientRequestId   String?               @unique
+  customerId        String?
+  customer          Customer?             @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  cashierId         String
+  cashier           User                  @relation("SaleCashier", fields: [cashierId], references: [id], onDelete: Restrict)
+  authorizedById    String?
+  authorizedBy      User?                 @relation("SaleAuthorizer", fields: [authorizedById], references: [id], onDelete: SetNull)
+  subtotalPaisa     Int
+  discountType      String                @default("fixed") // 'percent' | 'fixed'
+  discountRaw       Int                   @default(0)       // bps if percent, paisa if fixed
+  discountPaisa     Int                   @default(0)
+  taxRateBps        Int                   @default(0)
+  taxPaisa          Int                   @default(0)
+  totalPaisa        Int
+  paidCashPaisa     Int                   @default(0)
+  paidBkashPaisa    Int                   @default(0)
+  paidCardPaisa     Int                   @default(0)
+  paidNagadPaisa    Int                   @default(0)
+  paidBankPaisa     Int                   @default(0)
+  cashTenderedPaisa Int                   @default(0)
+  changePaisa       Int                   @default(0)
+  duePaisa          Int                   @default(0)
+  returnedPaisa     Int                   @default(0)
+  dueDate           String?
+  customerName      String                @default("")
+  customerPhone     String                @default("")
+  status            String                @default("completed") // 'completed' | 'cancelled'
+  cancelReason      String                @default("")
+  note              String                @default("")
+  isDemo            Boolean               @default(false)
+  createdAt         DateTime              @default(now())
+  editedAt          DateTime?
+  items             SaleItem[]
+  returns           ReturnRecord[]
+  payments          Payment[]
+  allocations       PaymentAllocation[]
+
+  @@index([customerId, createdAt])
+  @@index([cashierId, createdAt])
+  @@index([createdAt])
+  @@index([status])
+  @@index([isDemo])
+}
+
+model SaleItem {
+  id               String                @id @default(cuid())
+  saleId           String
+  sale             Sale                  @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  productId        String
+  product          Product               @relation(fields: [productId], references: [id], onDelete: Restrict)
+  productName      String
+  unit             String
+  qtyMilli         Int
+  returnedQtyMilli Int                   @default(0)
+  unitPricePaisa   Int
+  lineTotalPaisa   Int
+  cogsPaisa        Int
+  batchAllocations SaleBatchAllocation[]
+  returnItems      ReturnItem[]
+
+  @@index([saleId])
+  @@index([productId])
+}
+
+model SaleBatchAllocation {
+  id               String         @id @default(cuid())
+  saleItemId       String
+  saleItem         SaleItem       @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+  batchId          String
+  batch            InventoryBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  qtyMilli         Int
+  returnedQtyMilli Int            @default(0)
+  unitCostPaisa    Int
+  unitPricePaisa   Int
+
+  @@index([saleItemId])
+  @@index([batchId])
+}
+
+model ReturnRecord {
+  id                 String       @id @default(cuid())
+  returnNo           String       @unique
+  clientRequestId    String?      @unique
+  saleId             String
+  sale               Sale         @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  customerId         String?
+  customer           Customer?    @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  totalAmountPaisa   Int
+  creditAppliedPaisa Int          @default(0)
+  refundedPaisa      Int          @default(0)
+  refundMethod       String       @default("cash") // 'cash' | 'bkash' | 'card' | 'nagad' | 'bank'
+  reason             String
+  processedById      String
+  processedBy        User         @relation("ReturnProcessor", fields: [processedById], references: [id], onDelete: Restrict)
+  authorizedById     String?
+  authorizedBy       User?        @relation("ReturnAuthorizer", fields: [authorizedById], references: [id], onDelete: SetNull)
+  isDemo             Boolean      @default(false)
+  createdAt          DateTime     @default(now())
+  items              ReturnItem[]
+  payments           Payment[]
+
+  @@index([saleId])
+  @@index([createdAt])
+  @@index([isDemo])
+}
+
+model ReturnItem {
+  id             String       @id @default(cuid())
+  returnId       String
+  returnRecord   ReturnRecord @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  saleItemId     String
+  saleItem       SaleItem     @relation(fields: [saleItemId], references: [id], onDelete: Restrict)
+  productId      String
+  product        Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qtyMilli       Int
+  lineTotalPaisa Int
+  cogsPaisa      Int
+
+  @@index([returnId])
+  @@index([saleItemId])
+}
+
+model PurchaseReturn {
+  id                 String               @id @default(cuid())
+  returnNo           String               @unique
+  clientRequestId    String?              @unique
+  purchaseId         String
+  purchase           Purchase             @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  supplierId         String
+  supplier           Supplier             @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  totalAmountPaisa   Int
+  creditAppliedPaisa Int                  @default(0)
+  refundedPaisa      Int                  @default(0)
+  refundMethod       String               @default("cash") // 'cash' | 'bkash' | 'card' | 'nagad' | 'bank'
+  reason             String
+  processedById      String
+  processedBy        User                 @relation("PurchaseReturnProcessor", fields: [processedById], references: [id], onDelete: Restrict)
+  isDemo             Boolean              @default(false)
+  createdAt          DateTime             @default(now())
+  items              PurchaseReturnItem[]
+  payments           Payment[]
+
+  @@index([purchaseId])
+  @@index([supplierId])
+  @@index([createdAt])
+  @@index([isDemo])
+}
+
+model PurchaseReturnItem {
+  id               String         @id @default(cuid())
+  purchaseReturnId String
+  purchaseReturn   PurchaseReturn @relation(fields: [purchaseReturnId], references: [id], onDelete: Cascade)
+  purchaseItemId   String
+  purchaseItem     PurchaseItem   @relation(fields: [purchaseItemId], references: [id], onDelete: Restrict)
+  productId        String
+  product          Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qtyMilli         Int
+  lineTotalPaisa   Int
+
+  @@index([purchaseReturnId])
+  @@index([purchaseItemId])
+}
+
+model Payment {
+  id               String              @id @default(cuid())
+  receiptNo        String              @unique
+  clientRequestId  String?             @unique
+  direction        String              // 'inflow' | 'outflow'
+  category         String              // 'sale_payment' | 'due_collection' | 'sale_refund' | 'supplier_payment' | 'purchase_return_refund'
+  method           String              // 'cash' | 'bkash' | 'card' | 'nagad' | 'bank'
+  amountPaisa      Int
+  customerId       String?
+  customer         Customer?           @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  supplierId       String?
+  supplier         Supplier?           @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  saleId           String?
+  sale             Sale?               @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  purchaseId       String?
+  purchase         Purchase?           @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  returnId         String?
+  returnRecord     ReturnRecord?       @relation(fields: [returnId], references: [id], onDelete: Restrict)
+  purchaseReturnId String?
+  purchaseReturn   PurchaseReturn?     @relation(fields: [purchaseReturnId], references: [id], onDelete: Restrict)
+  note             String              @default("")
+  isDemo           Boolean             @default(false)
+  createdById      String
+  createdBy        User                @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt        DateTime            @default(now())
+  allocations      PaymentAllocation[]
+
+  @@index([createdAt, direction, method])
+  @@index([customerId, createdAt])
+  @@index([supplierId, createdAt])
+  @@index([saleId])
+  @@index([purchaseId])
+  @@index([isDemo])
+}
+
+model PaymentAllocation {
+  id                String           @id @default(cuid())
+  paymentId         String
+  payment           Payment          @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  targetType        String           // 'sale' | 'opening_balance' | 'purchase'
+  saleId            String?
+  sale              Sale?            @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  customerOpeningId String?
+  customerOpening   CustomerOpening? @relation(fields: [customerOpeningId], references: [id], onDelete: Restrict)
+  purchaseId        String?
+  purchase          Purchase?        @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  amountPaisa       Int
+  createdAt         DateTime         @default(now())
+
+  @@index([paymentId])
+  @@index([saleId])
+  @@index([customerOpeningId])
+  @@index([purchaseId])
+}
+
+model CustomerLedgerEntry {
+  id                String   @id @default(cuid())
+  customerId        String
+  customer          Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  entryType         String   // 'opening' | 'sale_due' | 'payment' | 'return_credit' | 'sale_cancel'
+  referenceType     String   @default("")
+  referenceId       String   @default("")
+  debitPaisa        Int      @default(0)
+  creditPaisa       Int      @default(0)
+  balanceAfterPaisa Int
+  note              String   @default("")
+  isDemo            Boolean  @default(false)
+  createdById       String?
+  createdBy         User?    @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt         DateTime @default(now())
+
+  @@index([customerId, createdAt])
+}
+
+model Expense {
+  id          String   @id @default(cuid())
+  category    String
+  description String
+  amountPaisa Int
+  method      String   // 'cash' | 'bkash' | 'card' | 'nagad' | 'bank'
+  isDemo      Boolean  @default(false)
+  expenseDate DateTime @default(now())
+  createdById String
+  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime @default(now())
+
+  @@index([expenseDate])
+  @@index([category])
+  @@index([isDemo])
+}
+
+model ActivityLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userName   String
+  action     String
+  entityType String   @default("")
+  entityId   String   @default("")
+  detail     String   @default("")
+  ipAddress  String   @default("")
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action])
+}
+
+model BusinessSetting {
+  id                        String   @id @default("default")
+  shopName                  String   @default("SMART POS")
+  address                   String   @default("")
+  phone                     String   @default("")
+  email                     String   @default("")
+  logoUrl                   String?
+  invoiceFooter             String   @default("Thank you for shopping with us!")
+  returnPolicy              String   @default("Items can be returned or exchanged within 7 days with original invoice in intact condition.")
+  termsAndConditions        String   @default("Goods once sold are subject to store return policy. Please retain this invoice for returns.")
+  currencySymbol            String   @default("৳")
+  taxRateBps                Int      @default(0)
+  defaultCreditDays         Int      @default(15)
+  expiryWarnDays            Int      @default(30)
+  cashierMaxDiscountBps     Int      @default(1000) // 10.00%
+  unitsJson                 String   @default("[\"pcs\",\"kg\",\"ltr\",\"pack\",\"dozen\"]")
+  enabledPaymentMethodsJson String   @default("[\"cash\",\"card\",\"bkash\",\"nagad\",\"bank\"]")
+  invoicePrefix             String   @default("INV")
+  defaultInvoiceFormat      String   @default("a4")
+  dateFormat                String   @default("dd MMM yyyy")
+  allowNegativeStock        Boolean  @default(false)
+  sessionTtlMinutes         Int      @default(720) // 12 hours
+  updatedAt                 DateTime @updatedAt
+}
+
+model BackupHistory {
+  id            String   @id @default(cuid())
+  fileName      String
+  backupType    String   // 'manual_db' | 'manual_json' | 'pre_restore' | 'pre_migration' | 'restore_db'
+  sizeBytes     Int      @default(0)
+  status        String   @default("verified") // 'verified' | 'failed'
+  note          String   @default("")
+  createdById   String?
+  createdBy     User?    @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdByName String   @default("System")
+  createdAt     DateTime @default(now())
+
+  @@index([createdAt])
+}
